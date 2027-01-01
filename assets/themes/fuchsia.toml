@@ -1,0 +1,15 @@
+name = "Fuchsia"
+background = "#0e020d"
+surface = "#160414"
+text = "#f8a8ff"
+accent = "#ff2ad4"
+second = "#b81d9c"
+dim = "#8a367d"
+select = "#c920a8"
+select_text = "#0e020d"
+scene = "sunset"
+layout = "classic"
+ansi = [
+  "#2a0e28", "#ff4d79", "#6be088", "#ffcf54", "#8a7dff", "#ff3be0", "#5ce6e6", "#ecc2ef",
+  "#6e3368", "#ff6b8f", "#8cf0a5", "#ffe07d", "#a69cff", "#ff70eb", "#88f2f2", "#fdeaff",
+]

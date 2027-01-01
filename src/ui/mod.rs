@@ -29,8 +29,8 @@ use crate::{
     vault::{
         VaultManager, VaultMode,
         crypto::{SecretKind, SecretPayload},
-        git::{self, ConflictChoice, GitState, SyncOutcome},
-        store::{AuthMethod, Host},
+        git::{self, ConflictChoice, ConnectOutcome, GitState, SyncOutcome},
+        store::{AuthMethod, Host, slugify},
         totp,
     },
 };
@@ -94,6 +94,7 @@ pub enum HitAction {
 }
 
 enum GitMsg {
+    InitDone { status: GitState, reload: bool },
     Status(GitState),
     SyncDone(Result<SyncOutcome>),
     ConflictResolved { remaining: Result<Vec<String>> },
@@ -154,31 +155,21 @@ async fn connect_repo_task(
     repo: &RemoteRepo,
 ) -> Result<ConnectReport> {
     let auth_url = provider.auth_https_url(&repo.https_url, token);
-    let has_git = repo_dir.join(".git").exists();
     let message;
     let mut conflicts = Vec::new();
-    let marker_missing;
-    if !has_git && git::dir_is_fresh_vault(repo_dir) {
-        git::clear_empty_skeleton(repo_dir);
-        git::clone_into(repo_dir, &auth_url).await?;
-        marker_missing = !git::has_n7ssh_marker(repo_dir);
-        message = format!("Connected & cloned {}", repo.full_name);
-    } else {
-        if !has_git {
-            git::init_repo(repo_dir, None).await?;
+    match git::connect_remote(repo_dir, &auth_url, "n7ssh: connect & sync inventory").await? {
+        ConnectOutcome::Cloned => {
+            message = format!("Connected & cloned {}", repo.full_name);
         }
-        git::set_remote(repo_dir, &auth_url).await?;
-        match git::sync(repo_dir, "n7ssh: connect & sync inventory").await? {
-            SyncOutcome::Conflicts(files) => {
-                conflicts = files;
-                message = "Connected; merge conflicts need resolution".to_string();
-            }
-            SyncOutcome::Synced(m) | SyncOutcome::LocalCommitted(m) => {
-                message = format!("Connected: {m}");
-            }
+        ConnectOutcome::Synced(SyncOutcome::Conflicts(files)) => {
+            conflicts = files;
+            message = "Connected; merge conflicts need resolution".to_string();
         }
-        marker_missing = !git::has_n7ssh_marker(repo_dir);
+        ConnectOutcome::Synced(SyncOutcome::Synced(m) | SyncOutcome::LocalCommitted(m)) => {
+            message = format!("Connected: {m}");
+        }
     }
+    let marker_missing = !git::has_n7ssh_marker(repo_dir);
     Ok(ConnectReport {
         provider,
         token: token.to_string(),
@@ -212,6 +203,7 @@ pub struct App {
     cached_host_rows: Vec<HostRow>,
 
     pub modal: Option<Modal>,
+    pending_host_save: Option<HostForm>,
     toast: Option<(String, bool, Instant)>,
     drag_hover_file: Option<PathBuf>,
 
@@ -382,6 +374,7 @@ impl App {
             host_selected: 0,
             cached_host_rows: vec![],
             modal: None,
+            pending_host_save: None,
             toast: None,
             drag_hover_file: None,
             client_tx,
@@ -433,9 +426,20 @@ impl App {
         let tx = self.git_tx.clone();
         let waker = self.waker.clone();
         self.rt.spawn(async move {
-            let _ = git::init_repo(&repo, remote.as_deref()).await;
+            let mut reload = false;
+            if let Some(url) = remote.as_deref() {
+                if !repo.join(".git").exists() {
+                    if let Ok(ConnectOutcome::Cloned) =
+                        git::connect_remote(&repo, url, "n7ssh: sync inventory & vault").await
+                    {
+                        reload = true;
+                    }
+                } else {
+                    let _ = git::init_repo(&repo, Some(url)).await;
+                }
+            }
             let st = git::status(&repo).await;
-            let _ = tx.send(GitMsg::Status(st));
+            let _ = tx.send(GitMsg::InitDone { status: st, reload });
             waker();
         });
     }
@@ -526,6 +530,14 @@ impl App {
 
     fn handle_git_msg(&mut self, msg: GitMsg) {
         match msg {
+            GitMsg::InitDone { status, reload } => {
+                self.git_state = status;
+                if reload {
+                    let _ = self.vault.reload();
+                    self.cached_host_rows = build_host_rows(&self.vault.hosts, &self.host_filter);
+                    self.select_first_host();
+                }
+            }
             GitMsg::Status(st) => {
                 self.git_state = st;
             }
@@ -849,7 +861,9 @@ impl App {
         // Smart drop into Host Editor or Secret Manager fills the SSH key path directly
         if let Some(Modal::HostEditor(form)) = &mut self.modal {
             let msg = if path.is_file() {
-                form.auth_idx = 2;
+                if form.auth_idx != 5 {
+                    form.auth_idx = 2;
+                }
                 form.auth_value = portable_path(&path);
                 form.field = 6;
                 form.error = None;
@@ -998,6 +1012,13 @@ impl App {
                             code.clear();
                             code.push_str(trimmed);
                             *focus_secret = false;
+                        } else if trimmed.to_ascii_lowercase().starts_with("otpauth://") {
+                            if let Ok(parsed) = totp::parse_secret_input(trimmed) {
+                                secret_input.clear();
+                                secret_input.push_str(&parsed);
+                            } else {
+                                secret_input.push_str(trimmed);
+                            }
                         } else {
                             secret_input.push_str(&cleaned);
                         }
@@ -1011,8 +1032,13 @@ impl App {
                     }
                 }
                 Modal::HostEditor(form) => {
+                    let multiline_key = form.auth_idx == 5 && form.field == 6;
                     if let Some(b) = form.active_buf_mut() {
-                        b.push_str(&single_line_paste(&text));
+                        if multiline_key {
+                            b.push_str(&text.replace("\r\n", "\n"));
+                        } else {
+                            b.push_str(&single_line_paste(&text));
+                        }
                     }
                 }
                 Modal::SecretPicker(st) => {
@@ -1434,6 +1460,11 @@ impl App {
             }
             Modal::FilePicker(fp) => self.cancel_file_picker(fp),
             Modal::SecretPicker(st) => self.cancel_secret_picker(st),
+            Modal::VaultUnlock { .. }
+            | Modal::VaultTotpSetup { .. }
+            | Modal::VaultTotpUnlock { .. } => {
+                self.pending_host_save = None;
+            }
             Modal::Settings { .. } => {
                 let _ = self.cfg.save();
             }
@@ -1531,6 +1562,11 @@ impl App {
             ModalClick::Close => {
                 let Some(modal) = self.modal.take() else { return };
                 match modal {
+                    Modal::VaultUnlock { .. }
+                    | Modal::VaultTotpSetup { .. }
+                    | Modal::VaultTotpUnlock { .. } => {
+                        self.pending_host_save = None;
+                    }
                     Modal::FilePicker(fp) => self.cancel_file_picker(fp),
                     Modal::SecretPicker(st) => self.cancel_secret_picker(st),
                     Modal::AuthInput { challenge, .. } => {
@@ -1555,6 +1591,33 @@ impl App {
                     *focus_secret = *need_secret && is_secret;
                 }
             }
+            ModalClick::VaultTotpToggleSecret => {
+                if let Some(Modal::VaultTotpUnlock { need_secret, focus_secret, error, .. }) = &mut self.modal {
+                    *need_secret = true;
+                    *focus_secret = true;
+                    *error = None;
+                }
+            }
+            ModalClick::VaultTotpCopySecret => {
+                let sec = match &self.modal {
+                    Some(Modal::VaultTotpSetup { secret, .. })
+                    | Some(Modal::VaultTotpBackup { secret, .. }) => Some(secret.clone()),
+                    _ => None,
+                };
+                if let Some(s) = sec {
+                    self.copy_to_clipboard(&s);
+                }
+            }
+            ModalClick::VaultTotpCopyUri => {
+                let u = match &self.modal {
+                    Some(Modal::VaultTotpSetup { uri, .. })
+                    | Some(Modal::VaultTotpBackup { uri, .. }) => Some(uri.clone()),
+                    _ => None,
+                };
+                if let Some(s) = u {
+                    self.copy_to_clipboard(&s);
+                }
+            }
             ModalClick::VaultSubmit => {
                 self.handle_modal_key(KeyEv { key: Key::Enter, mods: Default::default() });
             }
@@ -1568,7 +1631,7 @@ impl App {
                 if let Some(Modal::HostEditor(form)) = &mut self.modal {
                     form.field = 5;
                     form.browse_focused = false;
-                    form.auth_idx = ((form.auth_idx as i32 + dir).rem_euclid(4)) as usize;
+                    form.auth_idx = ((form.auth_idx as i32 + dir).rem_euclid(6)) as usize;
                 }
             }
             ModalClick::HostBrowseKey => {
@@ -1588,6 +1651,15 @@ impl App {
                     let st = SecretPickerState::open_for_host(form, &self.vault.secrets);
                     self.modal = Some(Modal::SecretPicker(st));
                 }
+            }
+            ModalClick::HostSyncKeyToVault => {
+                if let Some(Modal::HostEditor(form)) = &mut self.modal {
+                    form.auth_idx = 5;
+                    form.field = 7;
+                    form.browse_focused = false;
+                    form.error = None;
+                }
+                self.notify("Switched to Vault Key — press Ctrl+S to encrypt & sync", false);
             }
             ModalClick::HostSave => {
                 self.save_host_editor();
@@ -1622,6 +1694,12 @@ impl App {
             }
             ModalClick::SecretUnlock => {
                 self.open_vault_modal(None);
+            }
+            ModalClick::SecretSyncLocalKeys => {
+                self.sync_local_keys_to_vault();
+            }
+            ModalClick::SecretTotpBackup => {
+                self.open_totp_backup_modal();
             }
             ModalClick::SecretFormField(i) => {
                 if let Some(Modal::SecretManager { creating: Some(sf), .. }) = &mut self.modal {
@@ -1937,16 +2015,24 @@ impl App {
             let tx = self.git_tx.clone();
             let waker = self.waker.clone();
             self.rt.spawn(async move {
-                if apply_remote {
+                if sync_now {
+                    let outcome = if apply_remote {
+                        match git::connect_remote(&repo, &url, "n7ssh: sync inventory & vault").await {
+                            Ok(ConnectOutcome::Cloned) => {
+                                Ok(SyncOutcome::Synced("Cloned & synced remote inventory".into()))
+                            }
+                            Ok(ConnectOutcome::Synced(o)) => Ok(o),
+                            Err(e) => Err(e),
+                        }
+                    } else {
+                        git::sync(&repo, "n7ssh: sync inventory & vault").await
+                    };
+                    let _ = tx.send(GitMsg::SyncDone(outcome));
+                } else if apply_remote {
                     let _ = git::set_remote(&repo, &url).await;
                 }
-                if sync_now {
-                    let outcome = git::sync(&repo, "n7ssh: sync inventory & vault").await;
-                    let _ = tx.send(GitMsg::SyncDone(outcome));
-                } else {
-                    let st = git::status(&repo).await;
-                    let _ = tx.send(GitMsg::Status(st));
-                }
+                let st = git::status(&repo).await;
+                let _ = tx.send(GitMsg::Status(st));
                 waker();
             });
             if sync_now {
@@ -2099,8 +2185,10 @@ impl App {
             Ok(rep) => {
                 self.cfg.git_remote = rep.clean_url.clone();
                 self.cfg.git_provider = rep.provider.slug().to_string();
+                self.cfg.auto_sync = true;
                 let _ = self.cfg.save();
                 let mut notes = vec![rep.message.clone()];
+                let mut saved_pat = false;
                 if self.vault.is_unlocked() {
                     let payload = SecretPayload {
                         kind: SecretKind::Password,
@@ -2108,13 +2196,17 @@ impl App {
                         secret: rep.token.clone(),
                         passphrase: None,
                     };
-                    let _ = self.vault.save_secret(&git_token_secret_id(rep.provider), &payload);
+                    saved_pat = self.vault.save_secret(&git_token_secret_id(rep.provider), &payload).is_ok();
                 } else {
                     notes.push("vault locked: token kept only in .git/config".into());
                 }
                 let _ = self.vault.reload();
                 self.cached_host_rows = build_host_rows(&self.vault.hosts, &self.host_filter);
-                self.refresh_git_status();
+                if saved_pat && rep.conflicts.is_empty() {
+                    self.trigger_git_sync("vault: save encrypted git token");
+                } else {
+                    self.refresh_git_status();
+                }
                 if !rep.conflicts.is_empty() {
                     let files = rep.conflicts.clone();
                     let first = files.first().cloned().unwrap_or_default();
@@ -2217,13 +2309,20 @@ impl App {
                 });
             }
             VaultMode::Totp => {
-                let need_secret = self.vault.local_totp_secret().is_none();
+                let (need_secret, error) = match self.vault.local_totp_matches_vault() {
+                    Some(true) => (false, None),
+                    Some(false) => (
+                        true,
+                        Some("Stored TOTP secret does not match this synced vault — enter the vault's Base32 secret".into()),
+                    ),
+                    None => (true, None),
+                };
                 self.modal = Some(Modal::VaultTotpUnlock {
                     code: String::new(),
                     secret_input: String::new(),
                     need_secret,
                     focus_secret: need_secret,
-                    error: None,
+                    error,
                     pending_host_id,
                 });
             }
@@ -2458,7 +2557,7 @@ impl App {
     }
 
     fn after_vault_write(&mut self, msg: &str) {
-        if self.cfg.auto_sync {
+        if self.cfg.auto_sync && !self.cfg.git_remote.trim().is_empty() {
             self.trigger_git_sync(msg);
         } else {
             self.refresh_git_status();
@@ -2711,7 +2810,92 @@ impl App {
     }
 
     fn save_host_editor(&mut self) {
-        let Some(Modal::HostEditor(mut form)) = self.modal.take() else { return };
+        let Some(Modal::HostEditor(form)) = self.modal.take() else { return };
+        self.save_host_form(form);
+    }
+
+    fn save_host_form(&mut self, mut form: HostForm) {
+        if matches!(form.auth_idx, 4 | 5) {
+            let mut host = match form.to_host_with_auth(AuthMethod::Prompt) {
+                Ok(h) => h,
+                Err(e) => {
+                    form.error = Some(e);
+                    self.modal = Some(Modal::HostEditor(form));
+                    return;
+                }
+            };
+            let raw_val = form.auth_value.trim();
+            if raw_val.is_empty() {
+                form.error = Some(if form.auth_idx == 4 {
+                    "Password is required".into()
+                } else {
+                    "Private key path or PEM is required".into()
+                });
+                self.modal = Some(Modal::HostEditor(form));
+                return;
+            }
+            let (kind, secret_body) = if form.auth_idx == 4 {
+                (SecretKind::Password, form.auth_value.clone())
+            } else {
+                let p = expand_tilde(raw_val);
+                let body = if !form.auth_value.contains('\n') && p.is_file() {
+                    match std::fs::read_to_string(&p) {
+                        Ok(s) => s,
+                        Err(e) => {
+                            form.error = Some(format!("Failed to read key file: {e}"));
+                            self.modal = Some(Modal::HostEditor(form));
+                            return;
+                        }
+                    }
+                } else if form.auth_value.contains('\n') {
+                    form.auth_value.clone()
+                } else {
+                    form.error = Some(format!("Key file not found: {}", p.display()));
+                    self.modal = Some(Modal::HostEditor(form));
+                    return;
+                };
+                (SecretKind::PrivateKey, body)
+            };
+
+            if !self.vault.is_unlocked() {
+                self.pending_host_save = Some(form);
+                self.open_vault_modal(None);
+                self.notify("Unlock vault to encrypt & sync host credentials", false);
+                return;
+            }
+
+            if host.id.is_empty() {
+                host.id = slugify(if host.name.is_empty() { &host.host } else { &host.name });
+            }
+            let suffix = if kind == SecretKind::Password { "pass" } else { "key" };
+            let secret_id = format!("{}-{suffix}", host.id);
+            let payload = SecretPayload {
+                kind,
+                label: format!("{} ({})", host.name, host.user),
+                secret: secret_body,
+                passphrase: (kind == SecretKind::PrivateKey && !form.key_passphrase.is_empty())
+                    .then(|| form.key_passphrase.clone()),
+            };
+            let clean_id = match self.vault.save_secret(&secret_id, &payload) {
+                Ok(id) => id,
+                Err(e) => {
+                    form.error = Some(e.to_string());
+                    self.modal = Some(Modal::HostEditor(form));
+                    return;
+                }
+            };
+            host.auth = AuthMethod::Secret { secret_id: clean_id.clone() };
+            if let Err(e) = self.vault.save_host(&mut host) {
+                form.error = Some(e.to_string());
+                self.modal = Some(Modal::HostEditor(form));
+                return;
+            }
+            self.cached_host_rows = build_host_rows(&self.vault.hosts, &self.host_filter);
+            self.notify(format!("Saved host {} (secret '{clean_id}' encrypted)", host.name), false);
+            self.after_vault_write(&format!("host: save {} + encrypted secret", host.id));
+            return;
+        }
+
         match form.to_host() {
             Ok(mut h) => {
                 if let Err(e) = self.vault.save_host(&mut h) {
@@ -2728,6 +2912,77 @@ impl App {
                 self.modal = Some(Modal::HostEditor(form));
             }
         }
+    }
+
+    fn finish_pending_host_save(&mut self) {
+        if let Some(form) = self.pending_host_save.take() {
+            self.save_host_form(form);
+        }
+    }
+
+    fn sync_local_keys_to_vault(&mut self) {
+        if !self.vault.is_unlocked() {
+            self.notify("Unlock the vault first ([u])", true);
+            return;
+        }
+        let hosts = self.vault.hosts.clone();
+        let mut migrated = 0usize;
+        let mut missing = 0usize;
+        for mut h in hosts {
+            let AuthMethod::KeyFile { path } = &h.auth else {
+                continue;
+            };
+            let expanded = expand_tilde(path.trim());
+            let Ok(body) = std::fs::read_to_string(&expanded) else {
+                missing += 1;
+                continue;
+            };
+            let secret_id = format!("{}-key", h.id);
+            let payload = SecretPayload {
+                kind: SecretKind::PrivateKey,
+                label: format!("{} ({})", h.name, h.user),
+                secret: body,
+                passphrase: None,
+            };
+            if let Ok(clean_id) = self.vault.save_secret(&secret_id, &payload) {
+                h.auth = AuthMethod::Secret { secret_id: clean_id };
+                if self.vault.save_host(&mut h).is_ok() {
+                    migrated += 1;
+                }
+            }
+        }
+        if migrated > 0 {
+            self.cached_host_rows = build_host_rows(&self.vault.hosts, &self.host_filter);
+            let msg = if missing > 0 {
+                format!("Encrypted {migrated} key(s) into vault ({missing} local file(s) missing)")
+            } else {
+                format!("Encrypted {migrated} local key(s) into synced vault")
+            };
+            self.notify(msg, missing > 0);
+            self.after_vault_write(&format!("secret: migrate {migrated} ssh key(s)"));
+        } else if missing > 0 {
+            self.notify(format!("{missing} local key file(s) not found on this PC"), true);
+        } else {
+            self.notify("All host keys are already stored in the vault", false);
+        }
+    }
+
+    fn open_totp_backup_modal(&mut self) {
+        if !self.vault.is_unlocked() {
+            self.notify("Unlock the vault first ([u])", true);
+            return;
+        }
+        if self.vault.vault_mode() != VaultMode::Totp {
+            self.notify("Only TOTP vaults have a TOTP backup secret", false);
+            return;
+        }
+        let Some(secret) = self.vault.local_totp_secret() else {
+            self.notify("No local TOTP secret found on this machine", true);
+            return;
+        };
+        let uri = totp::otpauth_uri(&secret);
+        let qr = totp::qr_matrix(&uri).unwrap_or_default();
+        self.modal = Some(Modal::VaultTotpBackup { secret, uri, qr });
     }
 
     fn save_secret_form(&mut self) {
@@ -2834,7 +3089,9 @@ impl App {
 
     fn copy_active_modal_field(&mut self) {
         let to_copy = match &self.modal {
-            Some(Modal::HostEditor(form)) => form.active_buf().map(str::to_string),
+            Some(Modal::HostEditor(form)) if !form.active_is_masked() => {
+                form.active_buf().map(str::to_string)
+            }
             Some(Modal::SecretManager { creating: Some(sf), .. }) if !sf.active_is_masked() => {
                 sf.active_buf().map(str::to_string)
             }
@@ -2844,7 +3101,8 @@ impl App {
             Some(Modal::GitConfig(st)) if st.step == GitStep::Main && st.field == 0 => {
                 Some(st.remote.clone())
             }
-            Some(Modal::VaultTotpSetup { uri, .. }) => Some(uri.clone()),
+            Some(Modal::VaultTotpSetup { secret, .. })
+            | Some(Modal::VaultTotpBackup { secret, .. }) => Some(secret.clone()),
             Some(Modal::QuickEditor { lines, .. }) => Some(lines.join("\n")),
             Some(Modal::AuthInput { challenge, input }) if !challenge.prompt.masked => Some(input.clone()),
             _ => None,
@@ -2866,6 +3124,17 @@ impl App {
             self.copy_active_modal_field();
             return;
         }
+        if k.ctrl('u') {
+            let uri_to_copy = match &self.modal {
+                Some(Modal::VaultTotpSetup { uri, .. })
+                | Some(Modal::VaultTotpBackup { uri, .. }) => Some(uri.clone()),
+                _ => None,
+            };
+            if let Some(u) = uri_to_copy {
+                self.copy_to_clipboard(&u);
+                return;
+            }
+        }
 
         let Some(mut modal) = self.modal.take() else { return };
         let mut keep = true;
@@ -2878,7 +3147,10 @@ impl App {
             }
 
             Modal::VaultUnlock { creating, pass, confirm, focus_confirm, error, pending_host_id } => match k.key {
-                Key::Esc => keep = false,
+                Key::Esc => {
+                    self.pending_host_save = None;
+                    keep = false;
+                }
                 Key::Tab if *creating => *focus_confirm = !*focus_confirm,
                 Key::Backspace => {
                     let target = if *creating && *focus_confirm { confirm } else { pass };
@@ -2900,9 +3172,10 @@ impl App {
                                     if created { "Vault initialized & unlocked" } else { "Vault unlocked" },
                                     false,
                                 );
-                                if created {
+                                if created && self.pending_host_save.is_none() {
                                     self.after_vault_write("vault: initialize header");
                                 }
+                                self.finish_pending_host_save();
                                 if let Some(hid) = pending {
                                     self.connect_host(&hid);
                                 }
@@ -2923,7 +3196,10 @@ impl App {
             },
 
             Modal::VaultTotpSetup { secret, code, error, pending_host_id, .. } => match k.key {
-                Key::Esc => keep = false,
+                Key::Esc => {
+                    self.pending_host_save = None;
+                    keep = false;
+                }
                 Key::Backspace => {
                     code.pop();
                 }
@@ -2936,7 +3212,10 @@ impl App {
                                 let pending = pending_host_id.take();
                                 keep = false;
                                 self.notify("TOTP vault initialized & unlocked", false);
-                                self.after_vault_write("vault: initialize TOTP header");
+                                if self.pending_host_save.is_none() {
+                                    self.after_vault_write("vault: initialize TOTP header");
+                                }
+                                self.finish_pending_host_save();
                                 if let Some(hid) = pending {
                                     self.connect_host(&hid);
                                 }
@@ -2958,9 +3237,23 @@ impl App {
                 }
             },
 
+            Modal::VaultTotpBackup { .. } => {
+                if matches!(k.key, Key::Esc | Key::Enter | Key::Char('q')) {
+                    keep = false;
+                }
+            }
+
             Modal::VaultTotpUnlock { code, secret_input, need_secret, focus_secret, error, pending_host_id } => {
                 match k.key {
-                    Key::Esc => keep = false,
+                    Key::Esc => {
+                        self.pending_host_save = None;
+                        keep = false;
+                    }
+                    Key::F(2) if !*need_secret => {
+                        *need_secret = true;
+                        *focus_secret = true;
+                        *error = None;
+                    }
                     Key::Tab | Key::Up | Key::Down if *need_secret => *focus_secret = !*focus_secret,
                     Key::Backspace => {
                         if *need_secret && *focus_secret {
@@ -2993,6 +3286,7 @@ impl App {
                                     let pending = pending_host_id.take();
                                     keep = false;
                                     self.notify("Vault unlocked", false);
+                                    self.finish_pending_host_save();
                                     if let Some(hid) = pending {
                                         self.connect_host(&hid);
                                     }
@@ -3007,7 +3301,7 @@ impl App {
                     _ => {
                         if let Some(c) = k.text() {
                             if *need_secret && *focus_secret {
-                                if c.is_ascii_alphanumeric() || matches!(c, '=' | ' ' | '-') {
+                                if c.is_ascii_alphanumeric() || matches!(c, '=' | ' ' | '-' | ':' | '/' | '?' | '&') {
                                     secret_input.push(c);
                                 }
                             } else if c.is_ascii_digit() && code.len() < 6 {
@@ -3020,17 +3314,19 @@ impl App {
 
             Modal::HostEditor(form) => {
                 let on_field6 = form.field == 6;
-                let has_browse = on_field6 && matches!(form.auth_idx, 1 | 2);
+                let has_browse = on_field6 && matches!(form.auth_idx, 1 | 2 | 5);
                 let on_browse = has_browse && form.browse_focused;
-                let key_picker_key = (k.ctrl('o') || k.key == Key::F(2)) && form.auth_idx == 2;
+                let key_picker_key = (k.ctrl('o') || k.key == Key::F(2)) && matches!(form.auth_idx, 2 | 5);
                 let secret_picker_key = (k.ctrl('o') || k.key == Key::F(2)) && form.auth_idx == 1;
                 let secret_field_enter =
                     form.auth_idx == 1 && on_field6 && !form.browse_focused && k.key == Key::Enter;
+                let field_count = form.field_count();
                 if k.ctrl('s') {
                     self.modal = Some(modal);
                     self.save_host_editor();
                     return;
-                } else if key_picker_key || (form.auth_idx == 2 && on_browse && matches!(k.key, Key::Enter | Key::Char(' ')))
+                } else if key_picker_key
+                    || (matches!(form.auth_idx, 2 | 5) && on_browse && matches!(k.key, Key::Enter | Key::Char(' ')))
                 {
                     let cur = form.auth_value.clone();
                     if let Modal::HostEditor(mut f) = modal {
@@ -3060,18 +3356,18 @@ impl App {
                                 form.browse_focused = true;
                             } else {
                                 form.browse_focused = false;
-                                form.field = (form.field + 1) % HostForm::FIELD_COUNT;
+                                form.field = (form.field + 1) % field_count;
                             }
                         }
                         Key::BackTab | Key::Up => {
                             if on_browse {
                                 form.browse_focused = false;
-                            } else if form.field == 7 && matches!(form.auth_idx, 1 | 2) {
+                            } else if form.field == 7 && matches!(form.auth_idx, 1 | 2 | 5) {
                                 form.field = 6;
                                 form.browse_focused = true;
                             } else {
                                 form.browse_focused = false;
-                                form.field = (form.field + HostForm::FIELD_COUNT - 1) % HostForm::FIELD_COUNT;
+                                form.field = (form.field + field_count - 1) % field_count;
                             }
                         }
                         Key::Right if has_browse && !form.browse_focused => {
@@ -3082,11 +3378,13 @@ impl App {
                         }
                         Key::Left if form.field == 5 => {
                             form.browse_focused = false;
-                            form.auth_idx = (form.auth_idx + 3) % 4;
+                            form.auth_idx = (form.auth_idx + 5) % 6;
+                            form.field = form.field.min(form.field_count() - 1);
                         }
                         Key::Right | Key::Char(' ') if form.field == 5 => {
                             form.browse_focused = false;
-                            form.auth_idx = (form.auth_idx + 1) % 4;
+                            form.auth_idx = (form.auth_idx + 1) % 6;
+                            form.field = form.field.min(form.field_count() - 1);
                         }
                         Key::Backspace => {
                             form.browse_focused = false;
@@ -3095,7 +3393,7 @@ impl App {
                             }
                         }
                         Key::Enter => {
-                            if form.field + 1 < HostForm::FIELD_COUNT {
+                            if form.field + 1 < field_count {
                                 form.field += 1;
                                 form.browse_focused = false;
                             } else {
@@ -3218,6 +3516,15 @@ impl App {
                                 self.notify(format!("Deleted secret '{}'", s.id), false);
                                 self.after_vault_write(&format!("secret: remove {}", s.id));
                                 *selected = selected.saturating_sub(1);
+                            }
+                        }
+                        Key::Char('s') => {
+                            self.sync_local_keys_to_vault();
+                        }
+                        Key::Char('t') => {
+                            self.open_totp_backup_modal();
+                            if matches!(self.modal, Some(Modal::VaultTotpBackup { .. })) {
+                                return;
                             }
                         }
                         _ => {}
@@ -4705,5 +5012,118 @@ mod tests {
                 assert_eq!(painted[y + qz][x + qz], qr[y][x], "QR module mismatch at ({x},{y})");
             }
         }
+    }
+
+    #[test]
+    fn totp_stale_local_secret_prompts_for_backup_and_backup_modal_works() {
+        let (dir, mut app) = make_test_app();
+        let secret_path = dir.path().join("totp.secret");
+
+        // Vault belongs to secret1, but local totp.secret holds an unrelated secret2.
+        let secret1 = totp::generate_secret();
+        let now = totp::now_secs();
+        let code1 = totp::code_for_secret(&secret1, now).unwrap();
+        app.vault.init_totp_vault(&secret1, &code1, now).unwrap();
+        app.vault.lock();
+
+        let secret2 = totp::generate_secret();
+        totp::save_local_secret(&secret_path, &secret2).unwrap();
+
+        // F10 detects the mismatch and shows the Secret input field.
+        app.handle_event(Event::Key(KeyEv { key: Key::F(10), mods: Default::default() }));
+        assert!(matches!(
+            &app.modal,
+            Some(Modal::VaultTotpUnlock { need_secret: true, focus_secret: true, error: Some(_), .. })
+        ));
+        draw_frame(&mut app, 120, 35);
+
+        // Pasting the otpauth:// URI extracts secret1 and unlocks with the 6-digit code.
+        app.handle_event(Event::Paste(totp::otpauth_uri(&secret1)));
+        app.handle_event(Event::Key(KeyEv { key: Key::Enter, mods: Default::default() }));
+        app.handle_event(Event::Paste(code1));
+        app.handle_event(Event::Key(KeyEv { key: Key::Enter, mods: Default::default() }));
+        assert!(app.modal.is_none());
+        assert!(app.vault.is_unlocked());
+        assert_eq!(app.vault.local_totp_secret().as_deref(), Some(secret1.as_str()));
+
+        // Secret Manager [t] opens the TOTP Backup modal for linking another PC.
+        app.handle_event(Event::Key(KeyEv { key: Key::Char('k'), mods: Default::default() }));
+        assert!(matches!(app.modal, Some(Modal::SecretManager { .. })));
+        draw_frame(&mut app, 120, 35);
+        app.handle_event(Event::Key(KeyEv { key: Key::Char('t'), mods: Default::default() }));
+        assert!(matches!(&app.modal, Some(Modal::VaultTotpBackup { secret, .. }) if secret == &secret1));
+        draw_frame(&mut app, 120, 35);
+    }
+
+    #[test]
+    fn host_editor_encrypts_password_and_key_to_vault_and_migrates_local_keys() {
+        let (dir, mut app) = make_test_app();
+        let key_file = dir.path().join("deploy_ed25519");
+        std::fs::write(&key_file, "-----BEGIN OPENSSH PRIVATE KEY-----\nTESTKEY\n-----END OPENSSH PRIVATE KEY-----").unwrap();
+
+        // 1. Add host with Vault Password (auth_idx = 4) while vault is locked -> triggers TOTP setup, then saves!
+        let mut form = HostForm::new_empty();
+        form.name = "app-pass".into();
+        form.host = "10.1.1.1".into();
+        form.user = "ubuntu".into();
+        form.auth_idx = 4;
+        form.auth_value = "super-pw".into();
+        app.modal = Some(Modal::HostEditor(form));
+        app.handle_event(Event::Key(KeyEv {
+            key: Key::Char('s'),
+            mods: crate::input::Mods { ctrl: true, ..Default::default() },
+        }));
+        let secret = match &app.modal {
+            Some(Modal::VaultTotpSetup { secret, .. }) => secret.clone(),
+            _ => panic!("expected TOTP setup modal for locked vault host save"),
+        };
+        let code = totp::code_for_secret(&secret, totp::now_secs()).unwrap();
+        app.handle_event(Event::Paste(code));
+        app.handle_event(Event::Key(KeyEv { key: Key::Enter, mods: Default::default() }));
+        assert!(app.modal.is_none());
+        assert!(app.vault.is_unlocked());
+        let h_pass = app.vault.hosts.iter().find(|h| h.id == "app-pass").expect("host saved");
+        let AuthMethod::Secret { secret_id } = h_pass.auth.clone() else {
+            panic!("expected encrypted secret auth, got {:?}", h_pass.auth);
+        };
+        assert_eq!(app.vault.load_secret(&secret_id).unwrap().secret, "super-pw");
+
+        // 2. Add host with Vault Key (auth_idx = 5) pointing to a key file -> encrypts PEM + passphrase!
+        let mut form2 = HostForm::new_empty();
+        form2.name = "app-key".into();
+        form2.host = "10.1.1.2".into();
+        form2.user = "deploy".into();
+        form2.auth_idx = 5;
+        form2.auth_value = key_file.to_string_lossy().to_string();
+        form2.key_passphrase = "kpass".into();
+        app.modal = Some(Modal::HostEditor(form2));
+        app.handle_event(Event::Key(KeyEv {
+            key: Key::Char('s'),
+            mods: crate::input::Mods { ctrl: true, ..Default::default() },
+        }));
+        assert!(app.modal.is_none());
+        let h_key = app.vault.hosts.iter().find(|h| h.id == "app-key").expect("key host saved");
+        let AuthMethod::Secret { secret_id: k_sid } = h_key.auth.clone() else {
+            panic!("expected encrypted secret auth, got {:?}", h_key.auth);
+        };
+        let dec = app.vault.load_secret(&k_sid).unwrap();
+        assert!(dec.secret.contains("TESTKEY"));
+        assert_eq!(dec.passphrase.as_deref(), Some("kpass"));
+
+        // 3. Migrate a host using AuthMethod::KeyFile into the encrypted vault via SecretManager [s].
+        let mut legacy_host = Host {
+            id: "legacy-local".into(),
+            name: "Legacy Local".into(),
+            host: "10.1.1.3".into(),
+            user: "admin".into(),
+            auth: AuthMethod::KeyFile { path: key_file.to_string_lossy().to_string() },
+            ..Host::default()
+        };
+        app.vault.save_host(&mut legacy_host).unwrap();
+        app.modal = Some(Modal::SecretManager { selected: 0, creating: None });
+        app.handle_event(Event::Key(KeyEv { key: Key::Char('s'), mods: Default::default() }));
+        let migrated = app.vault.hosts.iter().find(|h| h.id == "legacy-local").unwrap();
+        assert!(matches!(&migrated.auth, AuthMethod::Secret { secret_id } if secret_id == "legacy-local-key"));
+        assert!(app.vault.load_secret("legacy-local-key").unwrap().secret.contains("TESTKEY"));
     }
 }

@@ -68,6 +68,20 @@ impl VaultManager {
         totp::load_local_secret(&self.totp_secret_path)
     }
 
+    /// True if a local TOTP secret exists AND matches the current `vault.toml` canary.
+    /// Returns `None` if no local secret exists or the vault is not a TOTP vault.
+    pub fn local_totp_matches_vault(&self) -> Option<bool> {
+        let secret = self.local_totp_secret()?;
+        let header = self.store.load_header().ok()?;
+        if !header.is_totp() {
+            return None;
+        }
+        let Ok(key) = MasterKey::derive(&secret, &header) else {
+            return Some(false);
+        };
+        Some(key.verify_canary(&header).is_ok())
+    }
+
     pub fn reload(&mut self) -> Result<()> {
         self.hosts = self.store.list_hosts()?;
         self.secrets = self.store.list_secrets()?;
@@ -140,7 +154,7 @@ impl VaultManager {
         }
         let supplied = secret_b32.filter(|s| !s.trim().is_empty());
         let secret = match supplied {
-            Some(s) => totp::normalize_secret(s)?,
+            Some(s) => totp::parse_secret_input(s)?,
             None => self.local_totp_secret().ok_or_else(|| {
                 anyhow::anyhow!("no TOTP secret stored on this machine — enter your Base32 backup secret")
             })?,

@@ -18,6 +18,7 @@ use ui::App;
 struct Cli {
     tui: bool,
     no_crt: bool,
+    install_desktop: bool,
     repo: Option<PathBuf>,
     theme: Option<String>,
     screenshot: Option<PathBuf>,
@@ -27,6 +28,7 @@ fn parse_cli() -> Result<Option<Cli>> {
     let mut cli = Cli {
         tui: false,
         no_crt: false,
+        install_desktop: false,
         repo: None,
         theme: None,
         screenshot: None,
@@ -35,6 +37,7 @@ fn parse_cli() -> Result<Option<Cli>> {
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "-h" | "--help" => {
+                let theme_list = Theme::all_names().join(", ");
                 println!(
                     "n7ssh {}\nRetro CRT SSH & SFTP manager inspired by Nexus-7, backed by Git + encrypted vault.\n\n\
                      USAGE:\n  n7ssh [OPTIONS]\n\n\
@@ -42,8 +45,9 @@ fn parse_cli() -> Result<Option<Cli>> {
                        --tui                 Run inside the current terminal (no CRT window)\n  \
                        --no-crt              Disable CRT glow, scanlines, and vignette\n  \
                        --repo <PATH>         Override Git inventory/vault repository path\n  \
-                       --theme <NAME>        Theme (CRT-Orange, Amber, Aurora, DOS-Blue, Paper-White)\n  \
+                       --theme <NAME>        Theme ({theme_list})\n  \
                        --screenshot <FILE>   Render one CRT frame to a PPM image and exit\n  \
+                       --install-desktop     Install app icon and .desktop entry into ~/.local/share\n  \
                        -V, --version         Print version\n  \
                        -h, --help            Print help",
                     env!("CARGO_PKG_VERSION")
@@ -56,6 +60,7 @@ fn parse_cli() -> Result<Option<Cli>> {
             }
             "--tui" => cli.tui = true,
             "--no-crt" => cli.no_crt = true,
+            "--install-desktop" => cli.install_desktop = true,
             "--repo" => {
                 let v = args.next().ok_or_else(|| anyhow::anyhow!("--repo requires a path"))?;
                 cli.repo = Some(PathBuf::from(v));
@@ -126,6 +131,11 @@ fn main() -> Result<()> {
     let Some(cli) = parse_cli()? else {
         return Ok(());
     };
+    if cli.install_desktop {
+        let desktop = render::icon::install_desktop_entry()?;
+        println!("Installed desktop icon and entry at {}", desktop.display());
+        return Ok(());
+    }
     let mut cfg = Config::load();
     if cli.no_crt {
         cfg.crt_effect = false;

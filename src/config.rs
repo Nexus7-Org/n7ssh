@@ -41,7 +41,7 @@ impl Default for Config {
             download_dir: default_download_dir(),
             git_remote: String::new(),
             git_provider: String::new(),
-            auto_sync: false,
+            auto_sync: true,
             vault_lock_minutes: 15,
             show_hosts_panel: true,
             show_sftp_panel: true,

@@ -1,0 +1,15 @@
+name = "Rose-Pink"
+background = "#12060c"
+surface = "#1a0a12"
+text = "#ffc2de"
+accent = "#ff66b2"
+second = "#d9468f"
+dim = "#9c4d73"
+select = "#d9468f"
+select_text = "#12060c"
+scene = "sunset"
+layout = "classic"
+ansi = [
+  "#2e1522", "#ff5c8a", "#6ee09c", "#ffd670", "#7aa8ff", "#ff7ac6", "#6ee6e6", "#f5d6e6",
+  "#78455e", "#ff7099", "#8cf0b4", "#ffe48c", "#9ec0ff", "#ff99d6", "#99f0f0", "#fff0f7",
+]

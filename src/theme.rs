@@ -75,6 +75,10 @@ const BUILTIN: &[&str] = &[
     include_str!("../assets/themes/aurora.toml"),
     include_str!("../assets/themes/dos-blue.toml"),
     include_str!("../assets/themes/mono.toml"),
+    include_str!("../assets/themes/rose-pink.toml"),
+    include_str!("../assets/themes/fuchsia.toml"),
+    include_str!("../assets/themes/crimson-red.toml"),
+    include_str!("../assets/themes/solar-yellow.toml"),
 ];
 
 pub fn all(extra_dir: Option<&Path>) -> Vec<Theme> {
@@ -101,6 +105,10 @@ pub fn all(extra_dir: Option<&Path>) -> Vec<Theme> {
 }
 
 impl Theme {
+    pub fn all_names() -> Vec<String> {
+        all(None).into_iter().map(|t| t.name).collect()
+    }
+
     pub fn load(name: &str, extra_dir: Option<&Path>) -> Theme {
         let mut themes = all(extra_dir);
         let idx = themes.iter().position(|t| t.name.eq_ignore_ascii_case(name)).unwrap_or(0);
@@ -159,5 +167,35 @@ impl Theme {
 
     pub fn error(&self) -> Style {
         Style::new().fg(self.ansi[9].into()).bg(self.surface.into()).add_modifier(Modifier::BOLD)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn all_builtin_themes_load_with_readable_contrast() {
+        let names = Theme::all_names();
+        for expected in [
+            "CRT-Orange",
+            "Amber",
+            "Aurora",
+            "DOS-Blue",
+            "Paper-White",
+            "Rose-Pink",
+            "Fuchsia",
+            "Crimson-Red",
+            "Solar-Yellow",
+        ] {
+            assert!(
+                names.iter().any(|n| n == expected),
+                "missing built-in theme {expected} in {names:?}"
+            );
+            let t = Theme::load(expected, None);
+            assert!(contrast(t.text, t.surface) >= 4.5, "{expected} text contrast too low");
+            assert!(contrast(t.dim, t.surface) >= 4.5, "{expected} dim contrast too low");
+            assert!(contrast(t.select_text, t.select) >= 4.5, "{expected} select contrast too low");
+        }
     }
 }

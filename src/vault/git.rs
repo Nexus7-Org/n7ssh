@@ -68,13 +68,12 @@ pub fn has_n7ssh_marker(repo: &Path) -> bool {
         == Some("n7ssh")
 }
 
-/// True when `dir` holds nothing but the empty vault skeleton directories
-/// (hosts/secrets/themes), i.e. a fresh machine where cloning is safe.
-pub fn dir_is_fresh_vault(dir: &Path) -> bool {
-    if dir.join(".git").exists() || !dir.is_dir() {
+/// True when `dir` holds no host TOMLs, encrypted secrets, or custom themes.
+pub fn dir_has_no_vault_data(dir: &Path) -> bool {
+    if !dir.is_dir() {
         return false;
     }
-    let no_files = |sub: &str, ext: &str| {
+    let no_ext_files = |sub: &str, ext: &str| {
         let p = dir.join(sub);
         !p.is_dir()
             || std::fs::read_dir(&p)
@@ -86,7 +85,23 @@ pub fn dir_is_fresh_vault(dir: &Path) -> bool {
                 })
                 .unwrap_or(true)
     };
-    no_files("hosts", "toml") && no_files("secrets", "enc") && no_files("themes", "")
+    let no_any_files = |sub: &str| {
+        let p = dir.join(sub);
+        !p.is_dir()
+            || std::fs::read_dir(&p)
+                .map(|mut rd| rd.next().is_none())
+                .unwrap_or(true)
+    };
+    no_ext_files("hosts", "toml") && no_ext_files("secrets", "enc") && no_any_files("themes")
+}
+
+/// True when `dir` holds nothing but the empty vault skeleton directories
+/// (hosts/secrets/themes), i.e. a fresh machine where cloning is safe.
+pub fn dir_is_fresh_vault(dir: &Path) -> bool {
+    if dir.join(".git").exists() || !dir.is_dir() {
+        return false;
+    }
+    dir_has_no_vault_data(dir)
 }
 
 /// Removes the empty skeleton subdirectories so `git clone` (which demands an
@@ -96,6 +111,91 @@ pub fn clear_empty_skeleton(dir: &Path) {
     for sub in ["hosts", "secrets", "themes"] {
         let _ = std::fs::remove_dir(dir.join(sub));
     }
+}
+
+/// True when `auth_url` has at least one branch head (i.e. is non-empty).
+pub async fn remote_has_commits(auth_url: &str) -> bool {
+    let Ok(out) = Command::new("git")
+        .args(["ls-remote", "--heads", auth_url])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output()
+        .await
+    else {
+        return false;
+    };
+    out.status.success() && !String::from_utf8_lossy(&out.stdout).trim().is_empty()
+}
+
+async fn has_commits(repo: &Path) -> bool {
+    run_git(repo, &["rev-parse", "--verify", "HEAD"])
+        .await
+        .map(|(ok, _, _)| ok)
+        .unwrap_or(false)
+}
+
+#[derive(Clone, Debug)]
+pub enum ConnectOutcome {
+    Cloned,
+    Synced(SyncOutcome),
+}
+
+/// Connects `repo_dir` to `auth_url`: clones cleanly when `repo_dir` has no
+/// local vault data/commits (replacing an unborn `.git` or empty `vault.toml`
+/// when the remote is already populated), otherwise links the remote and syncs.
+pub async fn connect_remote(repo_dir: &Path, auth_url: &str, commit_msg: &str) -> Result<ConnectOutcome> {
+    std::fs::create_dir_all(repo_dir)?;
+    let has_git = repo_dir.join(".git").exists();
+    let git_unborn_local = !has_git || (!has_commits(repo_dir).await && !has_remote(repo_dir).await);
+    let no_data = dir_has_no_vault_data(repo_dir);
+    let has_local_header = repo_dir.join("vault.toml").is_file();
+
+    if no_data && git_unborn_local {
+        let remote_populated = remote_has_commits(auth_url).await;
+        if !has_local_header || remote_populated {
+            let marker_bak = std::fs::read(repo_dir.join(MARKER_FILE)).ok();
+            let header_bak = if remote_populated {
+                std::fs::read(repo_dir.join("vault.toml")).ok()
+            } else {
+                None
+            };
+            clear_empty_skeleton(repo_dir);
+            let _ = std::fs::remove_file(repo_dir.join(MARKER_FILE));
+            if remote_populated {
+                let _ = std::fs::remove_file(repo_dir.join("vault.toml"));
+            }
+            if has_git {
+                let _ = std::fs::remove_dir_all(repo_dir.join(".git"));
+            }
+            if std::fs::read_dir(repo_dir).map(|mut r| r.next().is_none()).unwrap_or(false) {
+                match clone_into(repo_dir, auth_url).await {
+                    Ok(()) => return Ok(ConnectOutcome::Cloned),
+                    Err(e) => {
+                        if let Some(m) = marker_bak {
+                            let _ = std::fs::write(repo_dir.join(MARKER_FILE), m);
+                        }
+                        if let Some(h) = header_bak {
+                            let _ = std::fs::write(repo_dir.join("vault.toml"), h);
+                        }
+                        return Err(e);
+                    }
+                }
+            }
+            // Fall through if user placed extra unrelated files in repo_dir.
+            if let Some(m) = marker_bak {
+                let _ = std::fs::write(repo_dir.join(MARKER_FILE), m);
+            }
+            if let Some(h) = header_bak {
+                let _ = std::fs::write(repo_dir.join("vault.toml"), h);
+            }
+        }
+    }
+
+    if !repo_dir.join(".git").exists() {
+        init_repo(repo_dir, None).await?;
+    }
+    set_remote(repo_dir, auth_url).await?;
+    let outcome = sync(repo_dir, commit_msg).await?;
+    Ok(ConnectOutcome::Synced(outcome))
 }
 
 /// Clones `auth_url` into an (emptied) `dir`. On failure any `.git` left
@@ -149,20 +249,14 @@ async fn run_git(repo: &Path, args: &[&str]) -> Result<(bool, String, String)> {
 pub async fn init_repo(repo: &Path, remote: Option<&str>) -> Result<()> {
     std::fs::create_dir_all(repo)?;
     if !repo.join(".git").exists() {
-        if let Some(url) = remote.filter(|u| !u.trim().is_empty()) {
-            // Try cloning if the directory is empty; otherwise init + add remote.
-            let is_empty = std::fs::read_dir(repo)?.next().is_none();
-            if is_empty {
-                let out = Command::new("git")
-                    .args(["clone", url])
-                    .arg(repo)
-                    .env("GIT_TERMINAL_PROMPT", "0")
-                    .output()
-                    .await
-                    .context("git clone failed")?;
-                if out.status.success() {
-                    return Ok(());
-                }
+        if let Some(url) = remote.filter(|u| !u.trim().is_empty())
+            && dir_is_fresh_vault(repo)
+            && !repo.join("vault.toml").exists()
+        {
+            clear_empty_skeleton(repo);
+            let _ = std::fs::remove_file(repo.join(MARKER_FILE));
+            if std::fs::read_dir(repo)?.next().is_none() && clone_into(repo, url).await.is_ok() {
+                return Ok(());
             }
         }
         // Stamp the marker before the slower git init subprocesses so a fresh
@@ -540,5 +634,91 @@ mod tests {
         assert!(left.is_empty());
         let resolved = s2.list_hosts().unwrap().into_iter().find(|h| h.id == "web-01").unwrap();
         assert_eq!(resolved.port, 2200);
+    }
+
+    #[tokio::test]
+    async fn second_machine_with_unborn_git_and_empty_vault_clones_and_unlocks_synced_secrets() {
+        use crate::vault::{
+            VaultManager,
+            crypto::{SecretKind, SecretPayload},
+            totp,
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let bare = tmp.path().join("remote.git");
+        std::fs::create_dir_all(&bare).unwrap();
+        let ok = Command::new("git")
+            .args(["init", "--bare", "-b", "main"])
+            .arg(&bare)
+            .status()
+            .await
+            .unwrap()
+            .success();
+        assert!(ok);
+        let remote_url = bare.to_string_lossy().to_string();
+
+        // PC1: create TOTP vault, encrypted password + private key secrets, and a host, then sync.
+        let c1 = tmp.path().join("pc1");
+        let s1_path = tmp.path().join("pc1.totp");
+        let mut vm1 = VaultManager::open_with_totp_path(c1.clone(), s1_path).unwrap();
+        let secret = totp::generate_secret();
+        let now = totp::now_secs();
+        let code = totp::code_for_secret(&secret, now).unwrap();
+        vm1.init_totp_vault(&secret, &code, now).unwrap();
+        vm1.save_secret(
+            "prod-pass",
+            &SecretPayload {
+                kind: SecretKind::Password,
+                label: "Prod Password".into(),
+                secret: "hunter2-sync".into(),
+                passphrase: None,
+            },
+        )
+        .unwrap();
+        vm1.save_secret(
+            "prod-key",
+            &SecretPayload {
+                kind: SecretKind::PrivateKey,
+                label: "Prod Key".into(),
+                secret: "-----BEGIN OPENSSH PRIVATE KEY-----\nSYNCED-KEY\n-----END OPENSSH PRIVATE KEY-----".into(),
+                passphrase: Some("keypass".into()),
+            },
+        )
+        .unwrap();
+        let mut h = Host {
+            id: "prod-1".into(),
+            name: "Prod 1".into(),
+            host: "10.0.0.10".into(),
+            auth: AuthMethod::Secret { secret_id: "prod-key".into() },
+            ..Host::default()
+        };
+        vm1.save_host(&mut h).unwrap();
+
+        let out = connect_remote(&c1, &remote_url, "pc1: initial push").await.unwrap();
+        assert!(matches!(out, ConnectOutcome::Synced(SyncOutcome::Synced(_))));
+
+        // PC2: simulate an existing unborn `.git` + `.n7ssh.json` + empty accidental `vault.toml` (0 hosts, 0 secrets).
+        let c2 = tmp.path().join("pc2");
+        let s2_path = tmp.path().join("pc2.totp");
+        let mut vm2 = VaultManager::open_with_totp_path(c2.clone(), s2_path.clone()).unwrap();
+        let other = totp::generate_secret();
+        let other_code = totp::code_for_secret(&other, now).unwrap();
+        vm2.init_totp_vault(&other, &other_code, now).unwrap();
+        init_repo(&c2, None).await.unwrap();
+
+        // Connecting PC2 to PC1's populated remote must clone cleanly without conflicts!
+        let out2 = connect_remote(&c2, &remote_url, "pc2: connect").await.unwrap();
+        assert!(matches!(out2, ConnectOutcome::Cloned), "expected clean clone, got {out2:?}");
+
+        // PC2 detects that its old local TOTP secret doesn't match the cloned vault, and unlocks with PC1's otpauth URI!
+        let mut vm2 = VaultManager::open_with_totp_path(c2.clone(), s2_path).unwrap();
+        assert_eq!(vm2.local_totp_matches_vault(), Some(false));
+        let uri = totp::otpauth_uri(&secret);
+        vm2.unlock_with_totp(Some(&uri), &code, now).unwrap();
+        assert_eq!(vm2.hosts.len(), 1);
+        assert_eq!(vm2.load_secret("prod-pass").unwrap().secret, "hunter2-sync");
+        let key = vm2.load_secret("prod-key").unwrap();
+        assert!(key.secret.contains("SYNCED-KEY"));
+        assert_eq!(key.passphrase.as_deref(), Some("keypass"));
     }
 }

@@ -1,0 +1,15 @@
+name = "Crimson-Red"
+background = "#0d0202"
+surface = "#160404"
+text = "#ff9c9c"
+accent = "#ff3b3b"
+second = "#c21f1f"
+dim = "#873232"
+select = "#c22727"
+select_text = "#0d0202"
+scene = "peak"
+layout = "classic"
+ansi = [
+  "#2b0d0d", "#ff4747", "#74d974", "#ffbf47", "#d96b6b", "#ff5c8a", "#e68a6e", "#f2c4c4",
+  "#6e2a2a", "#ff6b6b", "#96ed96", "#ffd470", "#f08a8a", "#ff85a8", "#f7aa94", "#ffe8e8",
+]

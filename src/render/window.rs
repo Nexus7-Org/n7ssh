@@ -3,7 +3,7 @@ use super::{DisplayHost, Waker};
 use crate::{
     config::Config,
     input::{Button, Event, Key, KeyEv, Mods, Pointer},
-    render::raster::{PxRect, Raster},
+    render::{icon, raster::{PxRect, Raster}},
     theme::Theme,
 };
 use anyhow::{Context, Result};
@@ -170,9 +170,17 @@ impl WindowHost {
 
 impl State {
     fn open(&mut self, el: &ActiveEventLoop) -> Result<()> {
-        let attrs = Window::default_attributes()
+        let mut attrs = Window::default_attributes()
             .with_title("N7-SSH // Retro CRT SSH & SFTP Manager")
-            .with_inner_size(PhysicalSize::new(self.want.0, self.want.1));
+            .with_inner_size(PhysicalSize::new(self.want.0, self.want.1))
+            .with_window_icon(icon::window_icon());
+        #[cfg(target_os = "linux")]
+        {
+            use winit::platform::wayland::WindowAttributesExtWayland;
+            use winit::platform::x11::WindowAttributesExtX11;
+            attrs = WindowAttributesExtX11::with_name(attrs, "n7ssh", "n7ssh");
+            attrs = WindowAttributesExtWayland::with_name(attrs, "n7ssh", "n7ssh");
+        }
         let window = Rc::new(el.create_window(attrs)?);
         let err = |e: softbuffer::SoftBufferError| anyhow::anyhow!("{e}");
         let ctx = softbuffer::Context::new(window.clone()).map_err(err)?;

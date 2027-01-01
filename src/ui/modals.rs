@@ -30,8 +30,10 @@ pub struct HostForm {
     pub host: String,
     pub port: String,
     pub user: String,
-    pub auth_idx: usize, // 0=Agent, 1=Secret, 2=KeyFile, 3=Prompt
+    /// 0=Agent, 1=Secret, 2=KeyFile, 3=Prompt, 4=VaultPassword, 5=VaultPrivateKey
+    pub auth_idx: usize,
     pub auth_value: String,
+    pub key_passphrase: String,
     pub jump_host: String,
     pub sftp_dir: String,
     pub notes: String,
@@ -42,6 +44,10 @@ pub struct HostForm {
 
 impl HostForm {
     pub const FIELD_COUNT: usize = 10;
+
+    pub fn field_count(&self) -> usize {
+        if self.auth_idx == 5 { 11 } else { Self::FIELD_COUNT }
+    }
 
     pub fn new_empty() -> Self {
         let d = Host::default();
@@ -54,6 +60,7 @@ impl HostForm {
             user: d.user,
             auth_idx: 0,
             auth_value: String::new(),
+            key_passphrase: String::new(),
             jump_host: String::new(),
             sftp_dir: String::new(),
             notes: String::new(),
@@ -79,6 +86,7 @@ impl HostForm {
             user: h.user.clone(),
             auth_idx,
             auth_value,
+            key_passphrase: String::new(),
             jump_host: h.jump_host.clone().unwrap_or_default(),
             sftp_dir: h.sftp_default_dir.clone().unwrap_or_default(),
             notes: h.notes.clone(),
@@ -93,11 +101,18 @@ impl HostForm {
             0 => "SSH Agent / Default Keys",
             1 => "Vault Secret (Encrypted)",
             2 => "Local Key File",
-            _ => "Interactive Password Prompt",
+            3 => "Interactive Password Prompt",
+            4 => "Vault Password (Encrypted & Synced)",
+            _ => "Vault Key (Encrypted & Synced)",
         }
     }
 
+    pub fn active_is_masked(&self) -> bool {
+        (self.auth_idx == 4 && self.field == 6) || (self.auth_idx == 5 && self.field == 7)
+    }
+
     pub fn active_buf_mut(&mut self) -> Option<&mut String> {
+        let is_vkey = self.auth_idx == 5;
         match self.field {
             0 => Some(&mut self.name),
             1 => Some(&mut self.group),
@@ -106,14 +121,19 @@ impl HostForm {
             4 => Some(&mut self.user),
             5 => None, // auth mode selector
             6 => Some(&mut self.auth_value),
+            7 if is_vkey => Some(&mut self.key_passphrase),
             7 => Some(&mut self.jump_host),
+            8 if is_vkey => Some(&mut self.jump_host),
             8 => Some(&mut self.sftp_dir),
+            9 if is_vkey => Some(&mut self.sftp_dir),
             9 => Some(&mut self.notes),
+            10 if is_vkey => Some(&mut self.notes),
             _ => None,
         }
     }
 
     pub fn active_buf(&self) -> Option<&str> {
+        let is_vkey = self.auth_idx == 5;
         match self.field {
             0 => Some(&self.name),
             1 => Some(&self.group),
@@ -122,11 +142,54 @@ impl HostForm {
             4 => Some(&self.user),
             5 => None,
             6 => Some(&self.auth_value),
+            7 if is_vkey => Some(&self.key_passphrase),
             7 => Some(&self.jump_host),
+            8 if is_vkey => Some(&self.jump_host),
             8 => Some(&self.sftp_dir),
+            9 if is_vkey => Some(&self.sftp_dir),
             9 => Some(&self.notes),
+            10 if is_vkey => Some(&self.notes),
             _ => None,
         }
+    }
+
+    pub fn to_host_with_auth(&self, auth: AuthMethod) -> Result<Host, String> {
+        let host = self.host.trim();
+        if host.is_empty() {
+            return Err("Hostname / IP is required".into());
+        }
+        let port: u16 = self.port.trim().parse().map_err(|_| "Port must be 1..65535".to_string())?;
+        if port == 0 {
+            return Err("Port must be 1..65535".to_string());
+        }
+        let user = self.user.trim();
+        if user.is_empty() {
+            return Err("Username is required".into());
+        }
+        let name = if self.name.trim().is_empty() {
+            host.to_string()
+        } else {
+            self.name.trim().to_string()
+        };
+        let group = if self.group.trim().is_empty() {
+            "default".to_string()
+        } else {
+            self.group.trim().to_string()
+        };
+        Ok(Host {
+            id: self.original_id.clone().unwrap_or_default(),
+            name,
+            group,
+            tags: vec![],
+            host: host.to_string(),
+            port,
+            user: user.to_string(),
+            auth,
+            jump_host: (!self.jump_host.trim().is_empty()).then(|| self.jump_host.trim().to_string()),
+            sftp_default_dir: (!self.sftp_dir.trim().is_empty()).then(|| self.sftp_dir.trim().to_string()),
+            follow_cwd: true,
+            notes: self.notes.trim().to_string(),
+        })
     }
 
     pub fn to_host(&self) -> Result<Host, String> {
@@ -158,7 +221,8 @@ impl HostForm {
                 }
                 AuthMethod::KeyFile { path: p.to_string() }
             }
-            _ => AuthMethod::Prompt,
+            3 => AuthMethod::Prompt,
+            _ => return Err("Secret must be encrypted in the vault first".into()),
         };
         let name = if self.name.trim().is_empty() {
             host.to_string()
@@ -553,6 +617,12 @@ pub enum Modal {
         error: Option<String>,
         pending_host_id: Option<String>,
     },
+    /// View/copy the local TOTP secret & QR code for setting up another PC.
+    VaultTotpBackup {
+        secret: String,
+        uri: String,
+        qr: Vec<Vec<bool>>,
+    },
     HostEditor(HostForm),
     SecretPicker(SecretPickerState),
     SecretManager {
@@ -597,10 +667,14 @@ pub enum ModalClick {
     VaultField(bool),
     VaultSubmit,
     VaultTotpFocus(bool),
+    VaultTotpToggleSecret,
+    VaultTotpCopySecret,
+    VaultTotpCopyUri,
     HostField(usize),
     HostCycleAuth(i32),
     HostBrowseKey,
     HostBrowseSecret,
+    HostSyncKeyToVault,
     HostSave,
     SecretPickerRow(usize),
     SecretPickerSelect,
@@ -608,6 +682,8 @@ pub enum ModalClick {
     SecretAdd,
     SecretDelete,
     SecretUnlock,
+    SecretSyncLocalKeys,
+    SecretTotpBackup,
     SecretFormField(usize),
     SecretToggleKind,
     SecretBrowseKey,
@@ -897,6 +973,8 @@ pub fn render_modal(
                     &mut layout,
                     &[
                         ("[Enter] Create & Unlock", ModalClick::VaultSubmit, true),
+                        ("[Ctrl+C] Copy Secret", ModalClick::VaultTotpCopySecret, false),
+                        ("[Ctrl+U] Copy URI", ModalClick::VaultTotpCopyUri, false),
                         ("[Esc] Cancel", ModalClick::Close, false),
                     ],
                     theme,
@@ -952,6 +1030,7 @@ pub fn render_modal(
                     &mut layout,
                     &[
                         ("[Enter] Create & Unlock", ModalClick::VaultSubmit, true),
+                        ("[Ctrl+C] Copy Secret", ModalClick::VaultTotpCopySecret, false),
                         ("[Esc] Cancel", ModalClick::Close, false),
                     ],
                     theme,
@@ -959,8 +1038,133 @@ pub fn render_modal(
             }
         }
 
+        Modal::VaultTotpBackup { secret, uri, qr } => {
+            let max_w = area.width.saturating_sub(2);
+            let max_h = area.height.saturating_sub(2);
+            let n = qr.len();
+            let fixed_rows: u16 = 3;
+            let qr_rows_for = |qz: usize| (n + 2 * qz + 1) / 2;
+            let inner_max = max_h.saturating_sub(2);
+            let mut qz = 4usize;
+            while qz > 2 && fixed_rows + qr_rows_for(qz) as u16 > inner_max {
+                qz -= 1;
+            }
+            let qr_rows = if n > 0 { qr_rows_for(qz) } else { 0 };
+            let qr_width = n + 2 * qz;
+            let qr_fits = n > 0
+                && fixed_rows + qr_rows as u16 <= inner_max
+                && (qr_width as u16).saturating_add(2) <= max_w;
+
+            if qr_fits {
+                let inner_h = fixed_rows + qr_rows as u16;
+                let need_w = (qr_width as u16).saturating_add(6);
+                let desired_w = ((area.width as u32 * 70) / 100).max(56) as u16;
+                let popup_w = desired_w.max(need_w).min(max_w);
+                let popup_h = (inner_h + 2).min(max_h);
+                let popup = Rect::new(
+                    area.x + (area.width - popup_w) / 2,
+                    area.y + (area.height - popup_h) / 2,
+                    popup_w,
+                    popup_h,
+                );
+                layout.popup = popup;
+                f.render_widget(Clear, popup);
+                let block = Block::default()
+                    .title(" TOTP BACKUP / LINK ANOTHER PC ")
+                    .title_style(theme.title(true))
+                    .borders(Borders::ALL)
+                    .border_style(theme.border(true))
+                    .style(theme.base());
+                let inner = block.inner(popup);
+                f.render_widget(block, popup);
+
+                let chunks = Layout::default()
+                    .direction(Direction::Vertical)
+                    .constraints([
+                        Constraint::Length(1),
+                        Constraint::Length(qr_rows as u16),
+                        Constraint::Length(1),
+                        Constraint::Length(1),
+                    ])
+                    .split(inner);
+                f.render_widget(
+                    Paragraph::new(Line::from(Span::styled(
+                        "Enter this Base32 secret (or scan QR) once on any new PC:",
+                        theme.base(),
+                    )))
+                    .alignment(Alignment::Center),
+                    chunks[0],
+                );
+                f.render_widget(Paragraph::new(qr_lines(qr, qz)).alignment(Alignment::Center), chunks[1]);
+                f.render_widget(
+                    Paragraph::new(Line::from(vec![
+                        Span::styled("Secret: ", theme.dimmed()),
+                        Span::styled(grouped_secret(secret), theme.accent().add_modifier(Modifier::BOLD)),
+                    ]))
+                    .alignment(Alignment::Center),
+                    chunks[2],
+                );
+                render_button_bar(
+                    f,
+                    chunks[3],
+                    &mut layout,
+                    &[
+                        ("[Ctrl+C] Copy Secret", ModalClick::VaultTotpCopySecret, true),
+                        ("[Ctrl+U] Copy URI", ModalClick::VaultTotpCopyUri, false),
+                        ("[Esc] Back", ModalClick::Close, false),
+                    ],
+                    theme,
+                );
+            } else {
+                let popup = centered_rect(76, 11.min(max_h), area);
+                layout.popup = popup;
+                f.render_widget(Clear, popup);
+                let block = Block::default()
+                    .title(" TOTP BACKUP / LINK ANOTHER PC ")
+                    .title_style(theme.title(true))
+                    .borders(Borders::ALL)
+                    .border_style(theme.border(true))
+                    .style(theme.base());
+                let inner = block.inner(popup);
+                f.render_widget(block, popup);
+                let chunks = Layout::default()
+                    .direction(Direction::Vertical)
+                    .constraints([Constraint::Min(4), Constraint::Length(1)])
+                    .split(inner);
+                let lines = vec![
+                    Line::from(Span::styled(
+                        "Enter this Base32 secret once on any new PC after Git sync:",
+                        theme.base(),
+                    )),
+                    Line::from(vec![
+                        Span::styled("  Secret : ", theme.dimmed()),
+                        Span::styled(grouped_secret(secret), theme.accent().add_modifier(Modifier::BOLD)),
+                    ]),
+                    Line::from(vec![
+                        Span::styled("  URI    : ", theme.dimmed()),
+                        Span::styled(
+                            truncate_right_str(uri, chunks[0].width.saturating_sub(11) as usize),
+                            theme.dimmed(),
+                        ),
+                    ]),
+                ];
+                f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), chunks[0]);
+                render_button_bar(
+                    f,
+                    chunks[1],
+                    &mut layout,
+                    &[
+                        ("[Ctrl+C] Copy Secret", ModalClick::VaultTotpCopySecret, true),
+                        ("[Ctrl+U] Copy URI", ModalClick::VaultTotpCopyUri, false),
+                        ("[Esc] Back", ModalClick::Close, false),
+                    ],
+                    theme,
+                );
+            }
+        }
+
         Modal::VaultTotpUnlock { code, secret_input, need_secret, focus_secret, error, .. } => {
-            let popup = centered_rect(64, if *need_secret { 14 } else { 10 }, area);
+            let popup = centered_rect(76, if *need_secret { 14 } else { 10 }, area);
             layout.popup = popup;
             f.render_widget(Clear, popup);
             let block = Block::default()
@@ -977,30 +1181,36 @@ pub fn render_modal(
                 .constraints([Constraint::Min(5), Constraint::Length(1)])
                 .split(inner);
 
-            let mut lines = vec![Line::from(Span::styled(
-                if *need_secret {
-                    "Enter your Base32 TOTP secret once on this PC, then the 6-digit code:"
-                } else {
-                    "Enter the 6-digit code from your authenticator:"
-                },
-                theme.base(),
-            ))];
-            lines.push(Line::from(""));
+            let intro = if *need_secret {
+                "Enter Base32 TOTP secret (or otpauth:// URI) once on this PC, then code:"
+            } else {
+                "Enter the 6-digit code from your authenticator:"
+            };
+            let mut lines = vec![
+                Line::from(Span::styled(truncate_right_str(intro, chunks[0].width as usize), theme.base())),
+                Line::from(""),
+            ];
             if *need_secret {
+                let sec_row = idx_line(&lines);
+                let max_sec = chunks[0].width.saturating_sub(15) as usize;
+                let sec_disp = truncate_left_str(secret_input.as_str(), max_sec.max(8));
                 lines.push(Line::from(vec![
                     Span::styled(
                         "TOTP Secret: ",
                         if *focus_secret { theme.accent() } else { theme.dimmed() },
                     ),
-                    Span::styled(secret_input.as_str(), theme.base()),
+                    Span::styled(sec_disp, theme.base()),
                     Span::styled(if *focus_secret { "_" } else { "" }, theme.accent()),
                 ]));
                 layout.hits.push((
-                    Rect::new(chunks[0].x, chunks[0].y + 2, chunks[0].width, 1),
+                    Rect::new(chunks[0].x, chunks[0].y + sec_row, chunks[0].width, 1),
                     ModalClick::VaultTotpFocus(true),
                 ));
                 lines.push(Line::from(Span::styled(
-                    "  (Base32 backup secret shown at setup; stored locally, never synced)",
+                    truncate_right_str(
+                        "  (Base32 backup or otpauth:// URI; stored locally in ~/.config, never synced)",
+                        chunks[0].width as usize,
+                    ),
                     theme.dimmed(),
                 )));
                 lines.push(Line::from(""));
@@ -1028,17 +1238,31 @@ pub fn render_modal(
                 lines.push(Line::from(Span::styled(format!("! {err}"), theme.error())));
             }
             f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), chunks[0]);
-            render_button_bar(
-                f,
-                chunks[1],
-                &mut layout,
-                &[("[Enter] Unlock", ModalClick::VaultSubmit, true), ("[Esc] Cancel", ModalClick::Close, false)],
-                theme,
-            );
+            if *need_secret {
+                render_button_bar(
+                    f,
+                    chunks[1],
+                    &mut layout,
+                    &[("[Enter] Unlock", ModalClick::VaultSubmit, true), ("[Esc] Cancel", ModalClick::Close, false)],
+                    theme,
+                );
+            } else {
+                render_button_bar(
+                    f,
+                    chunks[1],
+                    &mut layout,
+                    &[
+                        ("[Enter] Unlock", ModalClick::VaultSubmit, true),
+                        ("[F2] Enter Secret", ModalClick::VaultTotpToggleSecret, false),
+                        ("[Esc] Cancel", ModalClick::Close, false),
+                    ],
+                    theme,
+                );
+            }
         }
 
         Modal::HostEditor(form) => {
-            let popup = centered_rect(68, 18, area);
+            let popup = centered_rect(72, 19, area);
             layout.popup = popup;
             f.render_widget(Clear, popup);
             let title = if form.original_id.is_some() { " EDIT HOST " } else { " NEW HOST " };
@@ -1053,27 +1277,42 @@ pub fn render_modal(
 
             let chunks = Layout::default()
                 .direction(Direction::Vertical)
-                .constraints([Constraint::Min(10), Constraint::Length(2), Constraint::Length(1)])
+                .constraints([Constraint::Min(11), Constraint::Length(2), Constraint::Length(1)])
                 .split(inner);
 
             let val_label = match form.auth_idx {
                 1 => "Secret ID ",
                 2 => "Key Path  ",
+                4 => "Password  ",
+                5 => "Key / PEM ",
                 _ => "Auth Arg  ",
             };
-            let rows: [(&str, &str); 10] = [
-                ("Name      ", &form.name),
-                ("Group     ", &form.group),
-                ("Host / IP ", &form.host),
-                ("Port      ", &form.port),
-                ("User      ", &form.user),
-                ("Auth Mode ", form.auth_label()),
-                (val_label, &form.auth_value),
-                ("Jump Host ", &form.jump_host),
-                ("SFTP Dir  ", &form.sftp_dir),
-                ("Notes     ", &form.notes),
+            let auth_val_disp: String = if form.auth_idx == 4 {
+                "*".repeat(form.auth_value.chars().count())
+            } else if form.auth_idx == 5 && form.auth_value.contains('\n') {
+                format!("<PEM pasted: {} bytes>", form.auth_value.len())
+            } else {
+                form.auth_value.clone()
+            };
+            let pass_disp = "*".repeat(form.key_passphrase.chars().count());
+            let mut rows: Vec<(&str, String)> = vec![
+                ("Name      ", form.name.clone()),
+                ("Group     ", form.group.clone()),
+                ("Host / IP ", form.host.clone()),
+                ("Port      ", form.port.clone()),
+                ("User      ", form.user.clone()),
+                ("Auth Mode ", form.auth_label().to_string()),
+                (val_label, auth_val_disp),
             ];
-            let mut lines = Vec::with_capacity(10);
+            if form.auth_idx == 5 {
+                rows.push(("Key Pass  ", pass_disp));
+            }
+            rows.push(("Jump Host ", form.jump_host.clone()));
+            rows.push(("SFTP Dir  ", form.sftp_dir.clone()));
+            rows.push(("Notes     ", form.notes.clone()));
+
+            let has_browse = matches!(form.auth_idx, 1 | 2 | 5);
+            let mut lines = Vec::with_capacity(rows.len());
             for (i, (k, v)) in rows.iter().enumerate() {
                 let row_y = chunks[0].y + i as u16;
                 let active = i == form.field;
@@ -1092,7 +1331,7 @@ pub fn render_modal(
                         Span::styled(format!("< {v} >"), vs),
                         Span::styled("  (click or ←/→)", theme.dimmed()),
                     ]));
-                } else if i == 6 && (form.auth_idx == 1 || form.auth_idx == 2) {
+                } else if i == 6 && has_browse {
                     let on_browse = active && form.browse_focused;
                     let (browse_lbl, browse_click) = if form.auth_idx == 1 {
                         ("[ Search Vault ]", ModalClick::HostBrowseSecret)
@@ -1148,10 +1387,11 @@ pub fn render_modal(
                     chunks[1],
                 );
             } else {
-                let hint = if form.auth_idx == 1 {
-                    "F2 or Enter opens Vault Secret Search | Ctrl+V Paste | Ctrl+C Copy"
-                } else {
-                    "Ctrl+V Paste | Ctrl+C Copy | Click any field"
+                let hint = match form.auth_idx {
+                    1 => "F2 or Enter opens Vault Secret Search | Ctrl+V Paste | Ctrl+C Copy",
+                    2 => "WARNING: Local path is NOT synced to Git. Use [Sync Key to Vault]!",
+                    4 | 5 => "Encrypted in Vault & synced via Git | Ctrl+V Paste | Ctrl+S Save",
+                    _ => "Ctrl+V Paste | Ctrl+C Copy | Click any field",
                 };
                 f.render_widget(
                     Paragraph::new(vec![Line::from(""), Line::from(Span::styled(hint, theme.dimmed()))]),
@@ -1166,6 +1406,19 @@ pub fn render_modal(
                     &mut layout,
                     &[
                         ("[Ctrl+S] Save", ModalClick::HostSave, true),
+                        ("[Ctrl+O] Browse Key", ModalClick::HostBrowseKey, true),
+                        ("[Sync Key to Vault]", ModalClick::HostSyncKeyToVault, true),
+                        ("[Esc] Cancel", ModalClick::Close, false),
+                    ],
+                    theme,
+                );
+            } else if form.auth_idx == 5 {
+                render_button_bar(
+                    f,
+                    chunks[2],
+                    &mut layout,
+                    &[
+                        ("[Ctrl+S] Encrypt & Save", ModalClick::HostSave, true),
                         ("[Ctrl+O] Browse Key", ModalClick::HostBrowseKey, true),
                         ("[Esc] Cancel", ModalClick::Close, false),
                     ],
@@ -1379,6 +1632,8 @@ pub fn render_modal(
                         ("[a] Add Secret", ModalClick::SecretAdd, true),
                         ("[d] Delete", ModalClick::SecretDelete, false),
                         ("[u] Unlock", ModalClick::SecretUnlock, !vault_unlocked),
+                        ("[s] Sync Keys", ModalClick::SecretSyncLocalKeys, false),
+                        ("[t] TOTP Backup", ModalClick::SecretTotpBackup, false),
                         ("[Esc] Close", ModalClick::Close, false),
                     ],
                     theme,

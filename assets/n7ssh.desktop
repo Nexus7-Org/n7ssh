@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=n7ssh
+Comment=Retro CRT SSH & SFTP Manager
+Exec=n7ssh
+Icon=n7ssh
+Terminal=false
+Categories=System;Network;TerminalEmulator;
+StartupWMClass=n7ssh

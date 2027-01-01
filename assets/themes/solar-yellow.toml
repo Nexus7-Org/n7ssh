@@ -1,0 +1,15 @@
+name = "Solar-Yellow"
+background = "#0b0900"
+surface = "#141100"
+text = "#fff280"
+accent = "#ffe600"
+second = "#bfa300"
+dim = "#82721a"
+select = "#c7aa00"
+select_text = "#0b0900"
+scene = "peak"
+layout = "classic"
+ansi = [
+  "#292405", "#ff6640", "#8cd943", "#ffe600", "#c9b842", "#e69a38", "#d4e64c", "#f5edb0",
+  "#6b6018", "#ff8566", "#a8f065", "#fff04d", "#e3d36b", "#ffb55c", "#e4f279", "#fffbe0",
+]

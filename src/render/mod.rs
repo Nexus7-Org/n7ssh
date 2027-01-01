@@ -1,4 +1,5 @@
 pub mod font;
+pub mod icon;
 pub mod raster;
 #[cfg(feature = "tui")]
 pub mod tui;

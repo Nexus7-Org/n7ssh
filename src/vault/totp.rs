@@ -109,6 +109,26 @@ pub fn normalize_secret(input: &str) -> Result<String> {
     Ok(base32_encode(&bytes))
 }
 
+/// Parses either a raw Base32 secret or an `otpauth://...` provisioning URI
+/// (extracting its `secret=` query parameter) and returns canonical Base32.
+pub fn parse_secret_input(input: &str) -> Result<String> {
+    let trimmed = input.trim();
+    if trimmed.to_ascii_lowercase().starts_with("otpauth://") {
+        let query = trimmed
+            .split_once('?')
+            .map(|(_, q)| q)
+            .ok_or_else(|| anyhow::anyhow!("otpauth URI is missing query parameters"))?;
+        for pair in query.split('&') {
+            let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+            if k.eq_ignore_ascii_case("secret") {
+                return normalize_secret(v);
+            }
+        }
+        bail!("otpauth URI does not contain a secret= parameter");
+    }
+    normalize_secret(trimmed)
+}
+
 /// RFC 4226 HOTP value for a raw secret and moving counter.
 pub fn hotp(secret: &[u8], counter: u64, digits: u32) -> u32 {
     let mut mac = HmacSha1::new_from_slice(secret).expect("HMAC-SHA1 accepts any key length");
@@ -305,5 +325,16 @@ mod tests {
         assert!(m[2][2] && m[3][3] && m[4][4]);
         // Bottom-right finder pattern present too.
         assert!(m[n - 1][n - 1] && m[n - 7][n - 7]);
+    }
+
+    #[test]
+    fn parse_secret_input_accepts_base32_and_otpauth_uri() {
+        let secret = generate_secret();
+        let uri = otpauth_uri(&secret);
+        assert_eq!(parse_secret_input(&secret).unwrap(), secret);
+        assert_eq!(parse_secret_input(&secret.to_ascii_lowercase()).unwrap(), secret);
+        assert_eq!(parse_secret_input(&uri).unwrap(), secret);
+        assert!(parse_secret_input("otpauth://totp/n7ssh:vault?issuer=n7ssh").is_err());
+        assert!(parse_secret_input("otpauth://totp/n7ssh:vault").is_err());
     }
 }
