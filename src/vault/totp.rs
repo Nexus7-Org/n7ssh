@@ -2,9 +2,12 @@
 //!
 //! The vault master key is derived with Argon2id from a random 160-bit TOTP
 //! secret, and unlocking requires a valid 6-digit TOTP code before the key is
-//! derived. The secret itself lives only in the per-machine config directory
-//! (mode 0600) and is never committed to the Git vault, so a synced repo alone
-//! cannot be decrypted. A second machine needs the Base32 secret entered once.
+//! derived. By default the secret lives only in the per-machine config
+//! directory (mode 0600), so a synced repo alone cannot be decrypted and a
+//! second machine needs the Base32 secret entered once. The user may
+//! explicitly opt in to syncing a passphrase-encrypted copy in the repo
+//! (`totp.secret.enc`, TOTP Backup modal) so second machines adopt it after
+//! entering the sync passphrase once at unlock.
 
 use anyhow::{Result, bail};
 use hmac::{Hmac, Mac};
@@ -29,7 +32,8 @@ pub fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
-/// Per-machine file holding the Base32 TOTP secret (never synced).
+/// Per-machine file holding the Base32 TOTP secret (not synced unless the
+/// user opted in to the repo-local synced copy).
 pub fn default_secret_path() -> PathBuf {
     crate::config::config_dir().join("totp.secret")
 }

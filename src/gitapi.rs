@@ -91,6 +91,8 @@ pub struct RemoteRepo {
 
 async fn http(provider: GitProvider, method: &str, url: &str, token: &str, body: Option<String>) -> Result<(u16, String)> {
     let mut cmd = Command::new("curl");
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW: never flash a console
     cmd.args(["-sS", "--max-time", "25", "--connect-timeout", "10", "-X", method, url]);
     match provider {
         GitProvider::GitHub => {

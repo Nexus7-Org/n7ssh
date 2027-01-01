@@ -86,6 +86,17 @@ pub fn slugify(s: &str) -> String {
     if trimmed.is_empty() { "item".into() } else { trimmed }
 }
 
+/// Optional plaintext copy of the TOTP secret inside the vault repo
+/// (legacy sync format; still adopted on unlock for compatibility).
+/// Its presence means second PCs adopt the secret after a normal Git
+/// sync — and that anyone with the repo can decrypt the vault.
+pub const TOTP_SYNC_FILE: &str = "totp.secret";
+
+/// Passphrase-encrypted copy of the TOTP secret inside the vault repo,
+/// written when the user opts in (TOTP Backup modal, `s`). Second PCs
+/// enter the sync passphrase once at unlock to adopt the secret.
+pub const TOTP_ENC_FILE: &str = "totp.secret.enc";
+
 pub struct VaultStore {
     root: PathBuf,
 }
@@ -109,6 +120,14 @@ impl VaultStore {
 
     pub fn header_path(&self) -> PathBuf {
         self.root.join("vault.toml")
+    }
+
+    pub fn totp_sync_path(&self) -> PathBuf {
+        self.root.join(TOTP_SYNC_FILE)
+    }
+
+    pub fn totp_enc_path(&self) -> PathBuf {
+        self.root.join(TOTP_ENC_FILE)
     }
 
     pub fn ensure_dirs(&self) -> Result<()> {

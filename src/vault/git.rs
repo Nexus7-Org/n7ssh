@@ -1,6 +1,16 @@
 use anyhow::{Context, Result, bail};
 use std::path::Path;
+use crate::vault::store::{TOTP_ENC_FILE, TOTP_SYNC_FILE};
 use tokio::process::Command;
+
+/// A `git` command with piped output. On Windows the GUI has no console,
+/// so CREATE_NO_WINDOW keeps child git processes from flashing one.
+fn git_command() -> Command {
+    let mut cmd = Command::new("git");
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    cmd
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum GitState {
@@ -115,7 +125,7 @@ pub fn clear_empty_skeleton(dir: &Path) {
 
 /// True when `auth_url` has at least one branch head (i.e. is non-empty).
 pub async fn remote_has_commits(auth_url: &str) -> bool {
-    let Ok(out) = Command::new("git")
+    let Ok(out) = git_command()
         .args(["ls-remote", "--heads", auth_url])
         .env("GIT_TERMINAL_PROMPT", "0")
         .output()
@@ -158,10 +168,22 @@ pub async fn connect_remote(repo_dir: &Path, auth_url: &str, commit_msg: &str) -
             } else {
                 None
             };
+            let totp_bak = if remote_populated {
+                std::fs::read(repo_dir.join(TOTP_SYNC_FILE)).ok()
+            } else {
+                None
+            };
+            let totp_enc_bak = if remote_populated {
+                std::fs::read(repo_dir.join(TOTP_ENC_FILE)).ok()
+            } else {
+                None
+            };
             clear_empty_skeleton(repo_dir);
             let _ = std::fs::remove_file(repo_dir.join(MARKER_FILE));
             if remote_populated {
                 let _ = std::fs::remove_file(repo_dir.join("vault.toml"));
+                let _ = std::fs::remove_file(repo_dir.join(TOTP_SYNC_FILE));
+                let _ = std::fs::remove_file(repo_dir.join(TOTP_ENC_FILE));
             }
             if has_git {
                 let _ = std::fs::remove_dir_all(repo_dir.join(".git"));
@@ -176,6 +198,12 @@ pub async fn connect_remote(repo_dir: &Path, auth_url: &str, commit_msg: &str) -
                         if let Some(h) = header_bak {
                             let _ = std::fs::write(repo_dir.join("vault.toml"), h);
                         }
+                        if let Some(t) = totp_bak {
+                            let _ = std::fs::write(repo_dir.join(TOTP_SYNC_FILE), t);
+                        }
+                        if let Some(t) = totp_enc_bak {
+                            let _ = std::fs::write(repo_dir.join(TOTP_ENC_FILE), t);
+                        }
                         return Err(e);
                     }
                 }
@@ -186,6 +214,12 @@ pub async fn connect_remote(repo_dir: &Path, auth_url: &str, commit_msg: &str) -
             }
             if let Some(h) = header_bak {
                 let _ = std::fs::write(repo_dir.join("vault.toml"), h);
+            }
+            if let Some(t) = totp_bak {
+                let _ = std::fs::write(repo_dir.join(TOTP_SYNC_FILE), t);
+            }
+            if let Some(t) = totp_enc_bak {
+                let _ = std::fs::write(repo_dir.join(TOTP_ENC_FILE), t);
             }
         }
     }
@@ -202,7 +236,7 @@ pub async fn connect_remote(repo_dir: &Path, auth_url: &str, commit_msg: &str) -
 /// behind by the aborted clone is removed so a retry starts clean.
 pub async fn clone_into(dir: &Path, auth_url: &str) -> Result<()> {
     std::fs::create_dir_all(dir)?;
-    let out = Command::new("git")
+    let out = git_command()
         .args(["clone", auth_url])
         .arg(dir)
         .env("GIT_TERMINAL_PROMPT", "0")
@@ -233,7 +267,7 @@ pub enum SyncOutcome {
 }
 
 async fn run_git(repo: &Path, args: &[&str]) -> Result<(bool, String, String)> {
-    let out = Command::new("git")
+    let out = git_command()
         .arg("-C")
         .arg(repo)
         .args(args)
@@ -431,7 +465,7 @@ pub async fn resolve_conflict(repo: &Path, file: &str, choice: ConflictChoice) -
     }
     let remaining = conflicted_files(repo).await;
     if remaining.is_empty() {
-        let out = Command::new("git")
+        let out = git_command()
             .arg("-C")
             .arg(repo)
             .args(["rebase", "--continue"])
@@ -522,7 +556,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let bare = tmp.path().join("remote.git");
         std::fs::create_dir_all(&bare).unwrap();
-        let ok = Command::new("git")
+        let ok = git_command()
             .args(["init", "--bare", "-b", "main"])
             .arg(&bare)
             .status()
@@ -568,7 +602,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let bare = tmp.path().join("remote.git");
         std::fs::create_dir_all(&bare).unwrap();
-        let ok = Command::new("git")
+        let ok = git_command()
             .args(["init", "--bare", "-b", "main"])
             .arg(&bare)
             .status()
@@ -647,7 +681,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let bare = tmp.path().join("remote.git");
         std::fs::create_dir_all(&bare).unwrap();
-        let ok = Command::new("git")
+        let ok = git_command()
             .args(["init", "--bare", "-b", "main"])
             .arg(&bare)
             .status()

@@ -151,6 +151,21 @@ fn main() -> Result<()> {
         return render_headless_screenshot(&shot_path, &cfg);
     }
 
+    // Windows: this is a console-subsystem binary, so opening the CRT
+    // window would leave its empty console window behind it. Detach from
+    // the console for the GUI path only (--tui/--help/--screenshot above
+    // keep it). Launched from a terminal, that terminal stays open and
+    // nothing else changes.
+    #[cfg(windows)]
+    if !cli.tui {
+        unsafe extern "system" {
+            fn FreeConsole() -> i32;
+        }
+        unsafe {
+            FreeConsole();
+        }
+    }
+
     let extra_themes = cfg.repo_dir.join("themes");
     let initial_theme = Theme::load(&cfg.theme, Some(&extra_themes));
     let mut display = open_display(cli.tui, &initial_theme, &cfg)?;

@@ -54,9 +54,26 @@ impl Default for Config {
 }
 
 pub fn home_dir() -> PathBuf {
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."))
+    if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+        return PathBuf::from(home);
+    }
+    // Windows normally has no HOME (Git Bash/MSYS may set one, handled
+    // above), so fall back to the standard Windows profile variables.
+    // Without this, home resolves to "." and config/repo/totp.secret end
+    // up relative to whatever directory the app was launched from.
+    #[cfg(windows)]
+    {
+        if let Some(profile) = std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()) {
+            return PathBuf::from(profile);
+        }
+        if let (Some(drive), Some(path)) = (
+            std::env::var_os("HOMEDRIVE").filter(|v| !v.is_empty()),
+            std::env::var_os("HOMEPATH").filter(|v| !v.is_empty()),
+        ) {
+            return PathBuf::from(drive).join(path);
+        }
+    }
+    PathBuf::from(".")
 }
 
 pub fn config_dir() -> PathBuf {

@@ -131,7 +131,13 @@ fn sanitize_repo_name(s: &str) -> String {
 fn detect_existing_git_auth() -> Option<String> {
     let ssh = crate::config::home_dir().join(".ssh");
     let has_keys = ["id_ed25519", "id_ecdsa", "id_rsa", "id_dsa"].iter().any(|k| ssh.join(k).exists());
-    let helper = std::process::Command::new("git")
+    let mut git_cmd = std::process::Command::new("git");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        git_cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let helper = git_cmd
         .args(["config", "--global", "--get", "credential.helper"])
         .output()
         .ok()
@@ -993,6 +999,10 @@ impl App {
                     let target = if *creating && *focus_confirm { confirm } else { pass };
                     target.push_str(&single_line_paste(&text));
                 }
+                Modal::TotpSyncPassphrase { pass, confirm, focus_confirm, .. } => {
+                    let target = if *focus_confirm { confirm } else { pass };
+                    target.push_str(&single_line_paste(&text));
+                }
                 Modal::VaultTotpSetup { code, .. } => {
                     let digits: String = single_line_paste(&text)
                         .chars()
@@ -1617,6 +1627,20 @@ impl App {
                 if let Some(s) = u {
                     self.copy_to_clipboard(&s);
                 }
+            }
+            ModalClick::VaultTotpSyncSecret => {
+                self.handle_modal_key(KeyEv { key: Key::Char('s'), mods: Default::default() });
+            }
+            ModalClick::VaultTotpRemoveSynced => {
+                self.handle_modal_key(KeyEv { key: Key::Char('x'), mods: Default::default() });
+            }
+            ModalClick::TotpSyncPassFocus(focus) => {
+                if let Some(Modal::TotpSyncPassphrase { focus_confirm, .. }) = &mut self.modal {
+                    *focus_confirm = focus;
+                }
+            }
+            ModalClick::TotpSyncPassSubmit => {
+                self.handle_modal_key(KeyEv { key: Key::Enter, mods: Default::default() });
             }
             ModalClick::VaultSubmit => {
                 self.handle_modal_key(KeyEv { key: Key::Enter, mods: Default::default() });
@@ -2982,7 +3006,8 @@ impl App {
         };
         let uri = totp::otpauth_uri(&secret);
         let qr = totp::qr_matrix(&uri).unwrap_or_default();
-        self.modal = Some(Modal::VaultTotpBackup { secret, uri, qr });
+        let synced = self.vault.has_synced_totp_secret();
+        self.modal = Some(Modal::VaultTotpBackup { secret, uri, qr, synced });
     }
 
     fn save_secret_form(&mut self) {
@@ -3211,7 +3236,7 @@ impl App {
                             Ok(()) => {
                                 let pending = pending_host_id.take();
                                 keep = false;
-                                self.notify("TOTP vault initialized & unlocked", false);
+                                self.notify("TOTP vault initialized & unlocked (k, t, s to sync secret via Git)", false);
                                 if self.pending_host_save.is_none() {
                                     self.after_vault_write("vault: initialize TOTP header");
                                 }
@@ -3237,11 +3262,66 @@ impl App {
                 }
             },
 
-            Modal::VaultTotpBackup { .. } => {
-                if matches!(k.key, Key::Esc | Key::Enter | Key::Char('q')) {
+            Modal::VaultTotpBackup { synced, .. } => match k.key {
+                Key::Esc | Key::Enter | Key::Char('q') => {
                     keep = false;
                 }
-            }
+                Key::Char('s') => {
+                    self.modal = Some(Modal::TotpSyncPassphrase {
+                        pass: String::new(),
+                        confirm: String::new(),
+                        focus_confirm: false,
+                        error: None,
+                    });
+                }
+                Key::Char('x') => match self.vault.remove_synced_totp_secret() {
+                    Ok(()) => {
+                        *synced = false;
+                        self.notify("Synced TOTP secret removed (note: still in Git history!)", false);
+                        self.after_vault_write("totp: remove synced secret");
+                    }
+                    Err(e) => self.notify(format!("Remove synced TOTP secret failed: {e}"), true),
+                },
+                _ => {}
+            },
+
+            Modal::TotpSyncPassphrase { pass, confirm, focus_confirm, error } => match k.key {
+                Key::Esc => {
+                    keep = false;
+                }
+                Key::Tab | Key::Up | Key::Down => *focus_confirm = !*focus_confirm,
+                Key::Backspace => {
+                    let target = if *focus_confirm { confirm } else { pass };
+                    target.pop();
+                }
+                Key::Enter => {
+                    if pass.is_empty() {
+                        *error = Some("Sync passphrase cannot be empty".into());
+                    } else if pass != confirm {
+                        *error = Some("Passphrases do not match".into());
+                        confirm.clear();
+                    } else {
+                        match self.vault.sync_totp_secret_encrypted(pass) {
+                            Ok(()) => {
+                                self.notify("TOTP secret synced encrypted (totp.secret.enc)", false);
+                                self.after_vault_write("totp: sync encrypted secret to vault repo");
+                                self.open_totp_backup_modal();
+                            }
+                            Err(e) => {
+                                *error = Some(e.to_string());
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    if let Some(c) = k.text()
+                        && !c.is_control()
+                    {
+                        let target = if *focus_confirm { confirm } else { pass };
+                        target.push(c);
+                    }
+                }
+            },
 
             Modal::VaultTotpUnlock { code, secret_input, need_secret, focus_secret, error, pending_host_id } => {
                 match k.key {

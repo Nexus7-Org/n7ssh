@@ -70,17 +70,29 @@ pub struct MasterKey {
     bytes: Zeroizing<[u8; 32]>,
 }
 
+/// Argon2id key derivation shared by vault keys and the TOTP transport copy.
+fn derive_key(
+    material: &str,
+    salt: &[u8],
+    mem_kib: u32,
+    iterations: u32,
+    parallelism: u32,
+) -> Result<Zeroizing<[u8; 32]>> {
+    let params = Params::new(mem_kib, iterations, parallelism, Some(32))
+        .map_err(|e| anyhow::anyhow!("invalid argon2 params: {e}"))?;
+    let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
+    let mut out = Zeroizing::new([0u8; 32]);
+    argon2
+        .hash_password_into(material.as_bytes(), salt, &mut *out)
+        .map_err(|e| anyhow::anyhow!("argon2 key derivation failed: {e}"))?;
+    Ok(out)
+}
+
 impl MasterKey {
     pub fn derive(passphrase: &str, header: &VaultHeader) -> Result<Self> {
         let salt = B64.decode(&header.salt_b64).context("invalid vault salt")?;
-        let params = Params::new(header.mem_kib, header.iterations, header.parallelism, Some(32))
-            .map_err(|e| anyhow::anyhow!("invalid argon2 params: {e}"))?;
-        let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
-        let mut out = Zeroizing::new([0u8; 32]);
-        argon2
-            .hash_password_into(passphrase.as_bytes(), &salt, &mut *out)
-            .map_err(|e| anyhow::anyhow!("argon2 key derivation failed: {e}"))?;
-        Ok(Self { bytes: out })
+        let bytes = derive_key(passphrase, &salt, header.mem_kib, header.iterations, header.parallelism)?;
+        Ok(Self { bytes })
     }
 
     /// Legacy passphrase vault creation.
@@ -220,6 +232,77 @@ impl MasterKey {
     }
 }
 
+/// On-disk envelope for the passphrase-encrypted TOTP secret copy synced
+/// in the vault repo (`totp.secret.enc`). The sync passphrase is never
+/// stored anywhere; it only exists in memory while sealing/opening.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TransportEnvelope {
+    pub version: u8,
+    pub mem_kib: u32,
+    pub iterations: u32,
+    pub parallelism: u32,
+    pub salt_b64: String,
+    pub nonce_b64: String,
+    pub ciphertext_b64: String,
+}
+
+const TRANSPORT_AAD: &[u8] = b"n7ssh:v1:totp-transport";
+const TRANSPORT_VERSION: u8 = 1;
+
+pub fn seal_totp_transport(passphrase: &str, secret_b32: &str) -> Result<TransportEnvelope> {
+    seal_totp_transport_with_params(passphrase, secret_b32, 65_536, 3, 1)
+}
+
+pub fn seal_totp_transport_with_params(
+    passphrase: &str,
+    secret_b32: &str,
+    mem_kib: u32,
+    iterations: u32,
+    parallelism: u32,
+) -> Result<TransportEnvelope> {
+    let mut salt = [0u8; 16];
+    OsRng.fill_bytes(&mut salt);
+    let key = derive_key(passphrase, &salt, mem_kib, iterations, parallelism)?;
+    let mut nonce = [0u8; 24];
+    OsRng.fill_bytes(&mut nonce);
+    let cipher = XChaCha20Poly1305::new((&*key).into());
+    let ct = cipher
+        .encrypt(
+            XNonce::from_slice(&nonce),
+            Payload { msg: secret_b32.as_bytes(), aad: TRANSPORT_AAD },
+        )
+        .map_err(|_| anyhow::anyhow!("totp transport encryption failed"))?;
+    Ok(TransportEnvelope {
+        version: TRANSPORT_VERSION,
+        mem_kib,
+        iterations,
+        parallelism,
+        salt_b64: B64.encode(salt),
+        nonce_b64: B64.encode(nonce),
+        ciphertext_b64: B64.encode(ct),
+    })
+}
+
+pub fn open_totp_transport(passphrase: &str, env: &TransportEnvelope) -> Result<Zeroizing<String>> {
+    if env.version != TRANSPORT_VERSION {
+        bail!("unsupported totp transport version {}", env.version);
+    }
+    let salt = B64.decode(&env.salt_b64).context("invalid totp transport salt")?;
+    let nonce = B64.decode(&env.nonce_b64).context("invalid totp transport nonce")?;
+    if nonce.len() != 24 {
+        bail!("invalid totp transport nonce length");
+    }
+    let ct = B64.decode(&env.ciphertext_b64).context("invalid totp transport ciphertext")?;
+    let key = derive_key(passphrase, &salt, env.mem_kib, env.iterations, env.parallelism)?;
+    let cipher = XChaCha20Poly1305::new((&*key).into());
+    let plain = cipher
+        .decrypt(XNonce::from_slice(&nonce), Payload { msg: &ct, aad: TRANSPORT_AAD })
+        .map_err(|_| anyhow::anyhow!("wrong TOTP sync passphrase or corrupt totp.secret.enc"))?;
+    Ok(Zeroizing::new(
+        String::from_utf8(plain).context("corrupt totp transport plaintext")?,
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -252,6 +335,18 @@ mod tests {
         let mut swapped = env1.clone();
         swapped.id = "other-key".into();
         assert!(key.decrypt_secret("other-key", &swapped).is_err());
+    }
+
+    #[test]
+    fn totp_transport_roundtrip_and_wrong_passphrase_fails() {
+        let secret = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
+        let env = seal_totp_transport_with_params("sync passphrase", secret, 1024, 1, 1).unwrap();
+        assert!(!env.ciphertext_b64.contains("GEZD"), "secret must not appear in ciphertext");
+        assert_eq!(open_totp_transport("sync passphrase", &env).unwrap().as_str(), secret);
+        assert!(open_totp_transport("wrong passphrase", &env).is_err());
+        let mut tampered = env.clone();
+        tampered.ciphertext_b64 = B64.encode(b"tampered-ciphertext-0123456789");
+        assert!(open_totp_transport("sync passphrase", &tampered).is_err());
     }
 
     #[test]
