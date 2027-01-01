@@ -31,7 +31,6 @@ use crate::{
         crypto::{SecretKind, SecretPayload},
         git::{self, ConflictChoice, ConnectOutcome, GitState, SyncOutcome},
         store::{AuthMethod, Host, slugify},
-        totp,
     },
 };
 use anyhow::Result;
@@ -999,48 +998,6 @@ impl App {
                     let target = if *creating && *focus_confirm { confirm } else { pass };
                     target.push_str(&single_line_paste(&text));
                 }
-                Modal::TotpSyncPassphrase { pass, confirm, focus_confirm, .. } => {
-                    let target = if *focus_confirm { confirm } else { pass };
-                    target.push_str(&single_line_paste(&text));
-                }
-                Modal::VaultTotpSetup { code, .. } => {
-                    let digits: String = single_line_paste(&text)
-                        .chars()
-                        .filter(|c| c.is_ascii_digit())
-                        .collect();
-                    for c in digits.chars() {
-                        if code.len() < 6 {
-                            code.push(c);
-                        }
-                    }
-                }
-                Modal::VaultTotpUnlock { code, secret_input, need_secret, focus_secret, .. } => {
-                    let cleaned = single_line_paste(&text);
-                    if *need_secret && *focus_secret {
-                        let trimmed = cleaned.trim();
-                        if trimmed.len() == 6 && trimmed.chars().all(|c| c.is_ascii_digit()) {
-                            code.clear();
-                            code.push_str(trimmed);
-                            *focus_secret = false;
-                        } else if trimmed.to_ascii_lowercase().starts_with("otpauth://") {
-                            if let Ok(parsed) = totp::parse_secret_input(trimmed) {
-                                secret_input.clear();
-                                secret_input.push_str(&parsed);
-                            } else {
-                                secret_input.push_str(trimmed);
-                            }
-                        } else {
-                            secret_input.push_str(&cleaned);
-                        }
-                    } else {
-                        let digits: String = cleaned.chars().filter(|c| c.is_ascii_digit()).collect();
-                        for c in digits.chars() {
-                            if code.len() < 6 {
-                                code.push(c);
-                            }
-                        }
-                    }
-                }
                 Modal::HostEditor(form) => {
                     let multiline_key = form.auth_idx == 5 && form.field == 6;
                     if let Some(b) = form.active_buf_mut() {
@@ -1470,9 +1427,7 @@ impl App {
             }
             Modal::FilePicker(fp) => self.cancel_file_picker(fp),
             Modal::SecretPicker(st) => self.cancel_secret_picker(st),
-            Modal::VaultUnlock { .. }
-            | Modal::VaultTotpSetup { .. }
-            | Modal::VaultTotpUnlock { .. } => {
+            Modal::VaultUnlock { .. } => {
                 self.pending_host_save = None;
             }
             Modal::Settings { .. } => {
@@ -1572,9 +1527,7 @@ impl App {
             ModalClick::Close => {
                 let Some(modal) = self.modal.take() else { return };
                 match modal {
-                    Modal::VaultUnlock { .. }
-                    | Modal::VaultTotpSetup { .. }
-                    | Modal::VaultTotpUnlock { .. } => {
+                    Modal::VaultUnlock { .. } => {
                         self.pending_host_save = None;
                     }
                     Modal::FilePicker(fp) => self.cancel_file_picker(fp),
@@ -1595,52 +1548,6 @@ impl App {
                 if let Some(Modal::VaultUnlock { focus_confirm, .. }) = &mut self.modal {
                     *focus_confirm = confirm;
                 }
-            }
-            ModalClick::VaultTotpFocus(is_secret) => {
-                if let Some(Modal::VaultTotpUnlock { focus_secret, need_secret, .. }) = &mut self.modal {
-                    *focus_secret = *need_secret && is_secret;
-                }
-            }
-            ModalClick::VaultTotpToggleSecret => {
-                if let Some(Modal::VaultTotpUnlock { need_secret, focus_secret, error, .. }) = &mut self.modal {
-                    *need_secret = true;
-                    *focus_secret = true;
-                    *error = None;
-                }
-            }
-            ModalClick::VaultTotpCopySecret => {
-                let sec = match &self.modal {
-                    Some(Modal::VaultTotpSetup { secret, .. })
-                    | Some(Modal::VaultTotpBackup { secret, .. }) => Some(secret.clone()),
-                    _ => None,
-                };
-                if let Some(s) = sec {
-                    self.copy_to_clipboard(&s);
-                }
-            }
-            ModalClick::VaultTotpCopyUri => {
-                let u = match &self.modal {
-                    Some(Modal::VaultTotpSetup { uri, .. })
-                    | Some(Modal::VaultTotpBackup { uri, .. }) => Some(uri.clone()),
-                    _ => None,
-                };
-                if let Some(s) = u {
-                    self.copy_to_clipboard(&s);
-                }
-            }
-            ModalClick::VaultTotpSyncSecret => {
-                self.handle_modal_key(KeyEv { key: Key::Char('s'), mods: Default::default() });
-            }
-            ModalClick::VaultTotpRemoveSynced => {
-                self.handle_modal_key(KeyEv { key: Key::Char('x'), mods: Default::default() });
-            }
-            ModalClick::TotpSyncPassFocus(focus) => {
-                if let Some(Modal::TotpSyncPassphrase { focus_confirm, .. }) = &mut self.modal {
-                    *focus_confirm = focus;
-                }
-            }
-            ModalClick::TotpSyncPassSubmit => {
-                self.handle_modal_key(KeyEv { key: Key::Enter, mods: Default::default() });
             }
             ModalClick::VaultSubmit => {
                 self.handle_modal_key(KeyEv { key: Key::Enter, mods: Default::default() });
@@ -1721,9 +1628,6 @@ impl App {
             }
             ModalClick::SecretSyncLocalKeys => {
                 self.sync_local_keys_to_vault();
-            }
-            ModalClick::SecretTotpBackup => {
-                self.open_totp_backup_modal();
             }
             ModalClick::SecretFormField(i) => {
                 if let Some(Modal::SecretManager { creating: Some(sf), .. }) = &mut self.modal {
@@ -2314,53 +2218,18 @@ impl App {
         }
     }
 
-    /// Opens the right vault modal for the current vault state: TOTP
-    /// enrollment when no vault exists, TOTP unlock for TOTP vaults, and the
-    /// legacy passphrase prompt only for old passphrase vaults.
+    /// Opens the vault modal: create a new passphrase vault when none exists,
+    /// or unlock the existing passphrase vault.
     fn open_vault_modal(&mut self, pending_host_id: Option<String>) {
-        match self.vault.vault_mode() {
-            VaultMode::None => {
-                let secret = totp::generate_secret();
-                let uri = totp::otpauth_uri(&secret);
-                let qr = totp::qr_matrix(&uri).unwrap_or_default();
-                self.modal = Some(Modal::VaultTotpSetup {
-                    secret,
-                    uri,
-                    qr,
-                    code: String::new(),
-                    error: None,
-                    pending_host_id,
-                });
-            }
-            VaultMode::Totp => {
-                let (need_secret, error) = match self.vault.local_totp_matches_vault() {
-                    Some(true) => (false, None),
-                    Some(false) => (
-                        true,
-                        Some("Stored TOTP secret does not match this synced vault — enter the vault's Base32 secret".into()),
-                    ),
-                    None => (true, None),
-                };
-                self.modal = Some(Modal::VaultTotpUnlock {
-                    code: String::new(),
-                    secret_input: String::new(),
-                    need_secret,
-                    focus_secret: need_secret,
-                    error,
-                    pending_host_id,
-                });
-            }
-            VaultMode::LegacyPassphrase => {
-                self.modal = Some(Modal::VaultUnlock {
-                    creating: false,
-                    pass: String::new(),
-                    confirm: String::new(),
-                    focus_confirm: false,
-                    error: None,
-                    pending_host_id,
-                });
-            }
-        }
+        let creating = self.vault.vault_mode() == VaultMode::None;
+        self.modal = Some(Modal::VaultUnlock {
+            creating,
+            pass: String::new(),
+            confirm: String::new(),
+            focus_confirm: false,
+            error: None,
+            pending_host_id,
+        });
     }
 
     fn handle_key(&mut self, k: KeyEv) {
@@ -2991,25 +2860,6 @@ impl App {
         }
     }
 
-    fn open_totp_backup_modal(&mut self) {
-        if !self.vault.is_unlocked() {
-            self.notify("Unlock the vault first ([u])", true);
-            return;
-        }
-        if self.vault.vault_mode() != VaultMode::Totp {
-            self.notify("Only TOTP vaults have a TOTP backup secret", false);
-            return;
-        }
-        let Some(secret) = self.vault.local_totp_secret() else {
-            self.notify("No local TOTP secret found on this machine", true);
-            return;
-        };
-        let uri = totp::otpauth_uri(&secret);
-        let qr = totp::qr_matrix(&uri).unwrap_or_default();
-        let synced = self.vault.has_synced_totp_secret();
-        self.modal = Some(Modal::VaultTotpBackup { secret, uri, qr, synced });
-    }
-
     fn save_secret_form(&mut self) {
         let Some(Modal::SecretManager { selected, creating: Some(mut sf) }) = self.modal.take() else {
             return;
@@ -3126,8 +2976,6 @@ impl App {
             Some(Modal::GitConfig(st)) if st.step == GitStep::Main && st.field == 0 => {
                 Some(st.remote.clone())
             }
-            Some(Modal::VaultTotpSetup { secret, .. })
-            | Some(Modal::VaultTotpBackup { secret, .. }) => Some(secret.clone()),
             Some(Modal::QuickEditor { lines, .. }) => Some(lines.join("\n")),
             Some(Modal::AuthInput { challenge, input }) if !challenge.prompt.masked => Some(input.clone()),
             _ => None,
@@ -3149,18 +2997,6 @@ impl App {
             self.copy_active_modal_field();
             return;
         }
-        if k.ctrl('u') {
-            let uri_to_copy = match &self.modal {
-                Some(Modal::VaultTotpSetup { uri, .. })
-                | Some(Modal::VaultTotpBackup { uri, .. }) => Some(uri.clone()),
-                _ => None,
-            };
-            if let Some(u) = uri_to_copy {
-                self.copy_to_clipboard(&u);
-                return;
-            }
-        }
-
         let Some(mut modal) = self.modal.take() else { return };
         let mut keep = true;
 
@@ -3219,178 +3055,6 @@ impl App {
                     }
                 }
             },
-
-            Modal::VaultTotpSetup { secret, code, error, pending_host_id, .. } => match k.key {
-                Key::Esc => {
-                    self.pending_host_save = None;
-                    keep = false;
-                }
-                Key::Backspace => {
-                    code.pop();
-                }
-                Key::Enter => {
-                    if code.len() != 6 {
-                        *error = Some("Enter the 6-digit code from your authenticator".into());
-                    } else {
-                        match self.vault.init_totp_vault(secret, code, totp::now_secs()) {
-                            Ok(()) => {
-                                let pending = pending_host_id.take();
-                                keep = false;
-                                self.notify("TOTP vault initialized & unlocked (k, t, s to sync secret via Git)", false);
-                                if self.pending_host_save.is_none() {
-                                    self.after_vault_write("vault: initialize TOTP header");
-                                }
-                                self.finish_pending_host_save();
-                                if let Some(hid) = pending {
-                                    self.connect_host(&hid);
-                                }
-                            }
-                            Err(e) => {
-                                *error = Some(e.to_string());
-                                code.clear();
-                            }
-                        }
-                    }
-                }
-                _ => {
-                    if let Some(c) = k.text()
-                        && c.is_ascii_digit()
-                        && code.len() < 6
-                    {
-                        code.push(c);
-                    }
-                }
-            },
-
-            Modal::VaultTotpBackup { synced, .. } => match k.key {
-                Key::Esc | Key::Enter | Key::Char('q') => {
-                    keep = false;
-                }
-                Key::Char('s') => {
-                    self.modal = Some(Modal::TotpSyncPassphrase {
-                        pass: String::new(),
-                        confirm: String::new(),
-                        focus_confirm: false,
-                        error: None,
-                    });
-                }
-                Key::Char('x') => match self.vault.remove_synced_totp_secret() {
-                    Ok(()) => {
-                        *synced = false;
-                        self.notify("Synced TOTP secret removed (note: still in Git history!)", false);
-                        self.after_vault_write("totp: remove synced secret");
-                    }
-                    Err(e) => self.notify(format!("Remove synced TOTP secret failed: {e}"), true),
-                },
-                _ => {}
-            },
-
-            Modal::TotpSyncPassphrase { pass, confirm, focus_confirm, error } => match k.key {
-                Key::Esc => {
-                    keep = false;
-                }
-                Key::Tab | Key::Up | Key::Down => *focus_confirm = !*focus_confirm,
-                Key::Backspace => {
-                    let target = if *focus_confirm { confirm } else { pass };
-                    target.pop();
-                }
-                Key::Enter => {
-                    if pass.is_empty() {
-                        *error = Some("Sync passphrase cannot be empty".into());
-                    } else if pass != confirm {
-                        *error = Some("Passphrases do not match".into());
-                        confirm.clear();
-                    } else {
-                        match self.vault.sync_totp_secret_encrypted(pass) {
-                            Ok(()) => {
-                                self.notify("TOTP secret synced encrypted (totp.secret.enc)", false);
-                                self.after_vault_write("totp: sync encrypted secret to vault repo");
-                                self.open_totp_backup_modal();
-                            }
-                            Err(e) => {
-                                *error = Some(e.to_string());
-                            }
-                        }
-                    }
-                }
-                _ => {
-                    if let Some(c) = k.text()
-                        && !c.is_control()
-                    {
-                        let target = if *focus_confirm { confirm } else { pass };
-                        target.push(c);
-                    }
-                }
-            },
-
-            Modal::VaultTotpUnlock { code, secret_input, need_secret, focus_secret, error, pending_host_id } => {
-                match k.key {
-                    Key::Esc => {
-                        self.pending_host_save = None;
-                        keep = false;
-                    }
-                    Key::F(2) if !*need_secret => {
-                        *need_secret = true;
-                        *focus_secret = true;
-                        *error = None;
-                    }
-                    Key::Tab | Key::Up | Key::Down if *need_secret => *focus_secret = !*focus_secret,
-                    Key::Backspace => {
-                        if *need_secret && *focus_secret {
-                            secret_input.pop();
-                        } else {
-                            code.pop();
-                        }
-                    }
-                    Key::Enter => {
-                        if *need_secret && *focus_secret && code.is_empty() {
-                            if secret_input.trim().is_empty() {
-                                *error = Some("Enter your Base32 TOTP secret first".into());
-                            } else {
-                                *focus_secret = false;
-                            }
-                        } else if code.len() != 6 {
-                            *error = Some("Enter the 6-digit code from your authenticator".into());
-                        } else {
-                            let res = if *need_secret && !secret_input.trim().is_empty() {
-                                self.vault.unlock_with_totp(
-                                    Some(secret_input.as_str()),
-                                    code,
-                                    totp::now_secs(),
-                                )
-                            } else {
-                                self.vault.unlock_with_totp(None, code, totp::now_secs())
-                            };
-                            match res {
-                                Ok(()) => {
-                                    let pending = pending_host_id.take();
-                                    keep = false;
-                                    self.notify("Vault unlocked", false);
-                                    self.finish_pending_host_save();
-                                    if let Some(hid) = pending {
-                                        self.connect_host(&hid);
-                                    }
-                                }
-                                Err(e) => {
-                                    *error = Some(e.to_string());
-                                    code.clear();
-                                }
-                            }
-                        }
-                    }
-                    _ => {
-                        if let Some(c) = k.text() {
-                            if *need_secret && *focus_secret {
-                                if c.is_ascii_alphanumeric() || matches!(c, '=' | ' ' | '-' | ':' | '/' | '?' | '&') {
-                                    secret_input.push(c);
-                                }
-                            } else if c.is_ascii_digit() && code.len() < 6 {
-                                code.push(c);
-                            }
-                        }
-                    }
-                }
-            }
 
             Modal::HostEditor(form) => {
                 let on_field6 = form.field == 6;
@@ -3600,12 +3264,6 @@ impl App {
                         }
                         Key::Char('s') => {
                             self.sync_local_keys_to_vault();
-                        }
-                        Key::Char('t') => {
-                            self.open_totp_backup_modal();
-                            if matches!(self.modal, Some(Modal::VaultTotpBackup { .. })) {
-                                return;
-                            }
                         }
                         _ => {}
                     }
@@ -4447,8 +4105,6 @@ mod tests {
         cfg.repo_dir = dir.path().join("repo");
         cfg.download_dir = dir.path().to_path_buf();
         let mut app = App::new(cfg, Arc::new(|| {})).unwrap();
-        // Keep TOTP state inside the temp dir instead of the real ~/.config.
-        app.vault.set_totp_secret_path(dir.path().join("totp.secret"));
         (dir, app)
     }
 
@@ -4873,79 +4529,56 @@ mod tests {
     }
 
     #[test]
-    fn f10_totp_vault_enroll_lock_and_unlock_flow() {
-        let (dir, mut app) = make_test_app();
-        let secret_path = dir.path().join("totp.secret");
+    fn f10_passphrase_vault_create_lock_and_unlock_flow() {
+        let (_dir, mut app) = make_test_app();
 
-        // F10 with no vault opens TOTP enrollment with a fresh Base32 secret.
+        // F10 with no vault opens passphrase creation with a confirmation field.
         app.handle_event(Event::Key(KeyEv { key: Key::F(10), mods: Default::default() }));
-        let secret = match &app.modal {
-            Some(Modal::VaultTotpSetup { secret, uri, .. }) => {
-                assert!(uri.starts_with("otpauth://totp/n7ssh:vault?secret="));
-                assert!(uri.contains(secret.as_str()));
-                secret.clone()
-            }
-            _ => panic!("expected TOTP setup modal"),
-        };
-        assert_eq!(secret.len(), 32);
-        assert!(!secret_path.exists(), "secret is written only after a valid confirmation code");
+        assert!(matches!(&app.modal, Some(Modal::VaultUnlock { creating: true, focus_confirm: false, .. })));
         draw_frame(&mut app, 120, 35);
 
-        let code = totp::code_for_secret(&secret, totp::now_secs()).unwrap();
-        let wrong = if code == "000000" { "000001" } else { "000000" };
-        for c in wrong.chars() {
-            app.handle_event(Event::Key(KeyEv { key: Key::Char(c), mods: Default::default() }));
-        }
+        // Mismatched confirmation is rejected.
+        app.handle_event(Event::Paste("correct horse".into()));
+        app.handle_event(Event::Key(KeyEv { key: Key::Tab, mods: Default::default() }));
+        assert!(matches!(&app.modal, Some(Modal::VaultUnlock { creating: true, focus_confirm: true, .. })));
+        app.handle_event(Event::Paste("wrong".into()));
         app.handle_event(Event::Key(KeyEv { key: Key::Enter, mods: Default::default() }));
-        assert!(matches!(&app.modal, Some(Modal::VaultTotpSetup { error: Some(_), code, .. }) if code.is_empty()));
+        assert!(matches!(&app.modal, Some(Modal::VaultUnlock { error: Some(_), .. })));
         assert_eq!(app.vault.vault_mode(), VaultMode::None);
 
-        app.handle_event(Event::Paste(code.clone()));
+        // Fix confirmation and create the vault.
+        app.handle_event(Event::Key(KeyEv { key: Key::Tab, mods: Default::default() }));
+        app.handle_event(Event::Key(KeyEv { key: Key::Tab, mods: Default::default() }));
+        for _ in 0..5 {
+            app.handle_event(Event::Key(KeyEv { key: Key::Backspace, mods: Default::default() }));
+        }
+        app.handle_event(Event::Paste("correct horse".into()));
         draw_frame(&mut app, 120, 35);
         app.handle_event(Event::Key(KeyEv { key: Key::Enter, mods: Default::default() }));
-        assert!(app.modal.is_none(), "setup modal should close after a valid code");
+        assert!(app.modal.is_none(), "setup modal should close after creating the vault");
         assert!(app.vault.is_unlocked());
-        assert_eq!(app.vault.vault_mode(), VaultMode::Totp);
-        assert!(secret_path.exists());
+        assert_eq!(app.vault.vault_mode(), VaultMode::Passphrase);
 
-        // F10 locks, F10 again asks for the TOTP code (local secret already present).
+        // F10 locks, F10 again asks for the passphrase.
         app.handle_event(Event::Key(KeyEv { key: Key::F(10), mods: Default::default() }));
         assert!(!app.vault.is_unlocked());
         app.handle_event(Event::Key(KeyEv { key: Key::F(10), mods: Default::default() }));
-        assert!(matches!(&app.modal, Some(Modal::VaultTotpUnlock { need_secret: false, .. })));
+        assert!(matches!(&app.modal, Some(Modal::VaultUnlock { creating: false, .. })));
         draw_frame(&mut app, 120, 35);
-        let fresh = totp::code_for_secret(&secret, totp::now_secs()).unwrap();
-        app.handle_event(Event::Paste(fresh));
+        app.handle_event(Event::Paste("bad passphrase".into()));
+        app.handle_event(Event::Key(KeyEv { key: Key::Enter, mods: Default::default() }));
+        assert!(matches!(&app.modal, Some(Modal::VaultUnlock { error: Some(_), .. })));
+        assert!(!app.vault.is_unlocked());
+        app.handle_event(Event::Paste("correct horse".into()));
         app.handle_event(Event::Key(KeyEv { key: Key::Enter, mods: Default::default() }));
         assert!(app.modal.is_none());
         assert!(app.vault.is_unlocked());
-
-        // Second PC: local secret is gone, so unlock asks for Base32 secret + code.
-        app.vault.lock();
-        std::fs::remove_file(&secret_path).unwrap();
-        app.handle_event(Event::Key(KeyEv { key: Key::F(10), mods: Default::default() }));
-        assert!(matches!(
-            &app.modal,
-            Some(Modal::VaultTotpUnlock { need_secret: true, focus_secret: true, .. })
-        ));
-        draw_frame(&mut app, 120, 35);
-        app.handle_event(Event::Paste(secret.clone()));
-        app.handle_event(Event::Key(KeyEv { key: Key::Enter, mods: Default::default() }));
-        assert!(matches!(&app.modal, Some(Modal::VaultTotpUnlock { focus_secret: false, .. })));
-        let fresh2 = totp::code_for_secret(&secret, totp::now_secs()).unwrap();
-        app.handle_event(Event::Paste(fresh2));
-        app.handle_event(Event::Key(KeyEv { key: Key::Enter, mods: Default::default() }));
-        assert!(app.modal.is_none());
-        assert!(app.vault.is_unlocked());
-        assert!(secret_path.exists(), "entered Base32 secret is saved locally after unlock");
     }
 
     #[test]
     fn host_editor_vault_secret_search_picker_flow() {
         let (_dir, mut app) = make_test_app();
-        let totp_secret = totp::generate_secret();
-        let code = totp::code_for_secret(&totp_secret, totp::now_secs()).unwrap();
-        app.vault.init_totp_vault(&totp_secret, &code, totp::now_secs()).unwrap();
+        app.vault.init_or_unlock("test passphrase").unwrap();
         for (id, label, kind) in [
             ("edge-key", "Edge bastion key", SecretKind::PrivateKey),
             ("prod-db", "Production database", SecretKind::Password),
@@ -5035,113 +4668,12 @@ mod tests {
     }
 
     #[test]
-    fn totp_setup_modal_draws_qr_matrix_from_buffer() {
-        use ratatui::style::Color;
-
-        let (_dir, mut app) = make_test_app();
-        app.handle_event(Event::Key(KeyEv { key: Key::F(10), mods: Default::default() }));
-        let (qr, uri) = match &app.modal {
-            Some(Modal::VaultTotpSetup { qr, uri, .. }) => (qr.clone(), uri.clone()),
-            _ => panic!("expected TOTP setup modal"),
-        };
-        let n = qr.len();
-        assert!(n >= 21 && qr.iter().all(|row| row.len() == n));
-        assert_eq!(totp::qr_matrix(&uri).unwrap(), qr);
-
-        let backend = TestBackend::new(120, 40);
-        let mut term = Terminal::new(backend).unwrap();
-        term.draw(|f| app.draw(f, true)).unwrap();
-        let buf = term.backend().buffer();
-
-        let is_bw = |c: Color| matches!(c, Color::Rgb(0, 0, 0) | Color::Rgb(255, 255, 255));
-        let qr_cell = |x: u16, y: u16| -> Option<(bool, bool)> {
-            let cell = buf.get(x, y);
-            if cell.symbol() == "▀" && is_bw(cell.fg) && is_bw(cell.bg) {
-                Some((cell.fg == Color::Rgb(0, 0, 0), cell.bg == Color::Rgb(0, 0, 0)))
-            } else {
-                None
-            }
-        };
-
-        let mut block: Option<(u16, u16, usize)> = None;
-        for y in 0..buf.area.height {
-            let xs: Vec<u16> = (0..buf.area.width).filter(|&x| qr_cell(x, y).is_some()).collect();
-            if !xs.is_empty() {
-                assert!(xs.windows(2).all(|w| w[1] == w[0] + 1), "QR cells should be contiguous");
-                block = Some((y, xs[0], xs.len()));
-                break;
-            }
-        }
-        let (y0, x0, total) = block.expect("QR block should be drawn in the setup modal");
-        let qz = 4usize;
-        assert_eq!(total, n + 2 * qz, "QR should include a 4-module quiet zone at 120x40");
-        let rows = total.div_ceil(2);
-        let mut painted = vec![vec![false; total]; rows * 2];
-        for r in 0..rows {
-            for x in 0..total {
-                let (top, bottom) = qr_cell(x0 + x as u16, y0 + r as u16).expect("full QR row");
-                painted[r * 2][x] = top;
-                painted[r * 2 + 1][x] = bottom;
-            }
-        }
-        for y in 0..qz {
-            assert!(painted[y].iter().all(|&dark| !dark), "quiet zone should be light");
-        }
-        for y in 0..n {
-            for x in 0..n {
-                assert_eq!(painted[y + qz][x + qz], qr[y][x], "QR module mismatch at ({x},{y})");
-            }
-        }
-    }
-
-    #[test]
-    fn totp_stale_local_secret_prompts_for_backup_and_backup_modal_works() {
-        let (dir, mut app) = make_test_app();
-        let secret_path = dir.path().join("totp.secret");
-
-        // Vault belongs to secret1, but local totp.secret holds an unrelated secret2.
-        let secret1 = totp::generate_secret();
-        let now = totp::now_secs();
-        let code1 = totp::code_for_secret(&secret1, now).unwrap();
-        app.vault.init_totp_vault(&secret1, &code1, now).unwrap();
-        app.vault.lock();
-
-        let secret2 = totp::generate_secret();
-        totp::save_local_secret(&secret_path, &secret2).unwrap();
-
-        // F10 detects the mismatch and shows the Secret input field.
-        app.handle_event(Event::Key(KeyEv { key: Key::F(10), mods: Default::default() }));
-        assert!(matches!(
-            &app.modal,
-            Some(Modal::VaultTotpUnlock { need_secret: true, focus_secret: true, error: Some(_), .. })
-        ));
-        draw_frame(&mut app, 120, 35);
-
-        // Pasting the otpauth:// URI extracts secret1 and unlocks with the 6-digit code.
-        app.handle_event(Event::Paste(totp::otpauth_uri(&secret1)));
-        app.handle_event(Event::Key(KeyEv { key: Key::Enter, mods: Default::default() }));
-        app.handle_event(Event::Paste(code1));
-        app.handle_event(Event::Key(KeyEv { key: Key::Enter, mods: Default::default() }));
-        assert!(app.modal.is_none());
-        assert!(app.vault.is_unlocked());
-        assert_eq!(app.vault.local_totp_secret().as_deref(), Some(secret1.as_str()));
-
-        // Secret Manager [t] opens the TOTP Backup modal for linking another PC.
-        app.handle_event(Event::Key(KeyEv { key: Key::Char('k'), mods: Default::default() }));
-        assert!(matches!(app.modal, Some(Modal::SecretManager { .. })));
-        draw_frame(&mut app, 120, 35);
-        app.handle_event(Event::Key(KeyEv { key: Key::Char('t'), mods: Default::default() }));
-        assert!(matches!(&app.modal, Some(Modal::VaultTotpBackup { secret, .. }) if secret == &secret1));
-        draw_frame(&mut app, 120, 35);
-    }
-
-    #[test]
     fn host_editor_encrypts_password_and_key_to_vault_and_migrates_local_keys() {
         let (dir, mut app) = make_test_app();
         let key_file = dir.path().join("deploy_ed25519");
         std::fs::write(&key_file, "-----BEGIN OPENSSH PRIVATE KEY-----\nTESTKEY\n-----END OPENSSH PRIVATE KEY-----").unwrap();
 
-        // 1. Add host with Vault Password (auth_idx = 4) while vault is locked -> triggers TOTP setup, then saves!
+        // 1. Add host with Vault Password (auth_idx = 4) while vault is locked -> creates passphrase vault, then saves!
         let mut form = HostForm::new_empty();
         form.name = "app-pass".into();
         form.host = "10.1.1.1".into();
@@ -5153,12 +4685,10 @@ mod tests {
             key: Key::Char('s'),
             mods: crate::input::Mods { ctrl: true, ..Default::default() },
         }));
-        let secret = match &app.modal {
-            Some(Modal::VaultTotpSetup { secret, .. }) => secret.clone(),
-            _ => panic!("expected TOTP setup modal for locked vault host save"),
-        };
-        let code = totp::code_for_secret(&secret, totp::now_secs()).unwrap();
-        app.handle_event(Event::Paste(code));
+        assert!(matches!(&app.modal, Some(Modal::VaultUnlock { creating: true, .. })));
+        app.handle_event(Event::Paste("vault-pass".into()));
+        app.handle_event(Event::Key(KeyEv { key: Key::Tab, mods: Default::default() }));
+        app.handle_event(Event::Paste("vault-pass".into()));
         app.handle_event(Event::Key(KeyEv { key: Key::Enter, mods: Default::default() }));
         assert!(app.modal.is_none());
         assert!(app.vault.is_unlocked());

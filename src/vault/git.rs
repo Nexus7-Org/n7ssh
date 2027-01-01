@@ -1,6 +1,5 @@
 use anyhow::{Context, Result, bail};
 use std::path::Path;
-use crate::vault::store::{TOTP_ENC_FILE, TOTP_SYNC_FILE};
 use tokio::process::Command;
 
 /// A `git` command with piped output. On Windows the GUI has no console,
@@ -168,22 +167,10 @@ pub async fn connect_remote(repo_dir: &Path, auth_url: &str, commit_msg: &str) -
             } else {
                 None
             };
-            let totp_bak = if remote_populated {
-                std::fs::read(repo_dir.join(TOTP_SYNC_FILE)).ok()
-            } else {
-                None
-            };
-            let totp_enc_bak = if remote_populated {
-                std::fs::read(repo_dir.join(TOTP_ENC_FILE)).ok()
-            } else {
-                None
-            };
             clear_empty_skeleton(repo_dir);
             let _ = std::fs::remove_file(repo_dir.join(MARKER_FILE));
             if remote_populated {
                 let _ = std::fs::remove_file(repo_dir.join("vault.toml"));
-                let _ = std::fs::remove_file(repo_dir.join(TOTP_SYNC_FILE));
-                let _ = std::fs::remove_file(repo_dir.join(TOTP_ENC_FILE));
             }
             if has_git {
                 let _ = std::fs::remove_dir_all(repo_dir.join(".git"));
@@ -198,12 +185,6 @@ pub async fn connect_remote(repo_dir: &Path, auth_url: &str, commit_msg: &str) -
                         if let Some(h) = header_bak {
                             let _ = std::fs::write(repo_dir.join("vault.toml"), h);
                         }
-                        if let Some(t) = totp_bak {
-                            let _ = std::fs::write(repo_dir.join(TOTP_SYNC_FILE), t);
-                        }
-                        if let Some(t) = totp_enc_bak {
-                            let _ = std::fs::write(repo_dir.join(TOTP_ENC_FILE), t);
-                        }
                         return Err(e);
                     }
                 }
@@ -214,12 +195,6 @@ pub async fn connect_remote(repo_dir: &Path, auth_url: &str, commit_msg: &str) -
             }
             if let Some(h) = header_bak {
                 let _ = std::fs::write(repo_dir.join("vault.toml"), h);
-            }
-            if let Some(t) = totp_bak {
-                let _ = std::fs::write(repo_dir.join(TOTP_SYNC_FILE), t);
-            }
-            if let Some(t) = totp_enc_bak {
-                let _ = std::fs::write(repo_dir.join(TOTP_ENC_FILE), t);
             }
         }
     }
@@ -675,7 +650,6 @@ mod tests {
         use crate::vault::{
             VaultManager,
             crypto::{SecretKind, SecretPayload},
-            totp,
         };
 
         let tmp = tempfile::tempdir().unwrap();
@@ -691,14 +665,10 @@ mod tests {
         assert!(ok);
         let remote_url = bare.to_string_lossy().to_string();
 
-        // PC1: create TOTP vault, encrypted password + private key secrets, and a host, then sync.
+        // PC1: create a passphrase vault, encrypted password + private key secrets, and a host, then sync.
         let c1 = tmp.path().join("pc1");
-        let s1_path = tmp.path().join("pc1.totp");
-        let mut vm1 = VaultManager::open_with_totp_path(c1.clone(), s1_path).unwrap();
-        let secret = totp::generate_secret();
-        let now = totp::now_secs();
-        let code = totp::code_for_secret(&secret, now).unwrap();
-        vm1.init_totp_vault(&secret, &code, now).unwrap();
+        let mut vm1 = VaultManager::open(c1.clone()).unwrap();
+        vm1.init_or_unlock("correct horse battery staple").unwrap();
         vm1.save_secret(
             "prod-pass",
             &SecretPayload {
@@ -733,22 +703,18 @@ mod tests {
 
         // PC2: simulate an existing unborn `.git` + `.n7ssh.json` + empty accidental `vault.toml` (0 hosts, 0 secrets).
         let c2 = tmp.path().join("pc2");
-        let s2_path = tmp.path().join("pc2.totp");
-        let mut vm2 = VaultManager::open_with_totp_path(c2.clone(), s2_path.clone()).unwrap();
-        let other = totp::generate_secret();
-        let other_code = totp::code_for_secret(&other, now).unwrap();
-        vm2.init_totp_vault(&other, &other_code, now).unwrap();
+        let mut vm2 = VaultManager::open(c2.clone()).unwrap();
+        vm2.init_or_unlock("other local passphrase").unwrap();
         init_repo(&c2, None).await.unwrap();
 
         // Connecting PC2 to PC1's populated remote must clone cleanly without conflicts!
         let out2 = connect_remote(&c2, &remote_url, "pc2: connect").await.unwrap();
         assert!(matches!(out2, ConnectOutcome::Cloned), "expected clean clone, got {out2:?}");
 
-        // PC2 detects that its old local TOTP secret doesn't match the cloned vault, and unlocks with PC1's otpauth URI!
-        let mut vm2 = VaultManager::open_with_totp_path(c2.clone(), s2_path).unwrap();
-        assert_eq!(vm2.local_totp_matches_vault(), Some(false));
-        let uri = totp::otpauth_uri(&secret);
-        vm2.unlock_with_totp(Some(&uri), &code, now).unwrap();
+        // PC2 unlocks the cloned vault with the shared passphrase.
+        let mut vm2 = VaultManager::open(c2.clone()).unwrap();
+        assert!(vm2.init_or_unlock("wrong passphrase").is_err());
+        assert!(!vm2.init_or_unlock("correct horse battery staple").unwrap());
         assert_eq!(vm2.hosts.len(), 1);
         assert_eq!(vm2.load_secret("prod-pass").unwrap().secret, "hunter2-sync");
         let key = vm2.load_secret("prod-key").unwrap();

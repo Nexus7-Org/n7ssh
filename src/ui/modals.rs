@@ -16,7 +16,7 @@ use crate::{
 use ratatui::{
     Frame,
     layout::{Alignment, Constraint, Direction, Layout, Rect},
-    style::{Color, Modifier, Style},
+    style::Modifier,
     text::{Line, Span},
     widgets::{Block, Borders, Clear, List, ListItem, Paragraph, Wrap},
 };
@@ -587,7 +587,7 @@ impl GitConfigState {
 }
 
 pub enum Modal {
-    /// Legacy master-passphrase unlock (only for vaults created before TOTP).
+    /// Create a new passphrase-protected vault or unlock an existing one.
     VaultUnlock {
         creating: bool,
         pass: String,
@@ -595,42 +595,6 @@ pub enum Modal {
         focus_confirm: bool,
         error: Option<String>,
         pending_host_id: Option<String>,
-    },
-    /// First-run TOTP enrollment: shows the generated Base32 secret + URI and
-    /// asks for a 6-digit code to confirm the authenticator is set up.
-    VaultTotpSetup {
-        secret: String,
-        uri: String,
-        /// QR matrix for the provisioning URI (row-major, true = dark module).
-        qr: Vec<Vec<bool>>,
-        code: String,
-        error: Option<String>,
-        pending_host_id: Option<String>,
-    },
-    /// Unlock a TOTP vault with a 6-digit code (plus the Base32 secret when
-    /// no local secret is stored on this machine yet).
-    VaultTotpUnlock {
-        code: String,
-        secret_input: String,
-        need_secret: bool,
-        focus_secret: bool,
-        error: Option<String>,
-        pending_host_id: Option<String>,
-    },
-    /// View/copy the local TOTP secret & QR code for setting up another PC,
-    /// and opt in/out of syncing a passphrase-encrypted copy in the repo.
-    VaultTotpBackup {
-        secret: String,
-        uri: String,
-        qr: Vec<Vec<bool>>,
-        synced: bool,
-    },
-    /// Set/change the sync passphrase protecting the synced TOTP secret copy.
-    TotpSyncPassphrase {
-        pass: String,
-        confirm: String,
-        focus_confirm: bool,
-        error: Option<String>,
     },
     HostEditor(HostForm),
     SecretPicker(SecretPickerState),
@@ -675,14 +639,6 @@ pub enum ModalClick {
     Close,
     VaultField(bool),
     VaultSubmit,
-    VaultTotpFocus(bool),
-    VaultTotpToggleSecret,
-    VaultTotpCopySecret,
-    VaultTotpCopyUri,
-    VaultTotpSyncSecret,
-    VaultTotpRemoveSynced,
-    TotpSyncPassFocus(bool),
-    TotpSyncPassSubmit,
     HostField(usize),
     HostCycleAuth(i32),
     HostBrowseKey,
@@ -696,7 +652,6 @@ pub enum ModalClick {
     SecretDelete,
     SecretUnlock,
     SecretSyncLocalKeys,
-    SecretTotpBackup,
     SecretFormField(usize),
     SecretToggleKind,
     SecretBrowseKey,
@@ -832,7 +787,7 @@ pub fn render_modal(
             let title = if *creating {
                 " INITIALIZE ENCRYPTED VAULT "
             } else {
-                " UNLOCK VAULT (LEGACY PASSPHRASE) "
+                " UNLOCK ENCRYPTED VAULT "
             };
             let block = Block::default()
                 .title(title)
@@ -851,9 +806,9 @@ pub fn render_modal(
             let mut lines = vec![
                 Line::from(Span::styled(
                     if *creating {
-                        "Set a master passphrase (Argon2id + XChaCha20-Poly1305):"
+                        "Set a vault passphrase (Argon2id + XChaCha20-Poly1305):"
                     } else {
-                        "Legacy vault: enter master passphrase to decrypt secrets:"
+                        "Enter vault passphrase to decrypt synced secrets:"
                     },
                     theme.base(),
                 )),
@@ -882,474 +837,12 @@ pub fn render_modal(
                 f,
                 chunks[1],
                 &mut layout,
-                &[("[Enter] Unlock", ModalClick::VaultSubmit, true), ("[Esc] Cancel", ModalClick::Close, false)],
+                &[
+                    (if *creating { "[Enter] Create & Unlock" } else { "[Enter] Unlock" }, ModalClick::VaultSubmit, true),
+                    ("[Esc] Cancel", ModalClick::Close, false),
+                ],
                 theme,
             );
-        }
-
-        Modal::VaultTotpSetup { secret, uri, qr, code, error, .. } => {
-            let max_w = area.width.saturating_sub(2);
-            let max_h = area.height.saturating_sub(2);
-            let n = qr.len();
-            let err_rows = u16::from(error.is_some());
-            // Fixed inner rows: intro, secret, code, buttons.
-            let fixed_rows: u16 = 4;
-            let qr_rows_for = |qz: usize| (n + 2 * qz + 1) / 2;
-            let inner_max = max_h.saturating_sub(2);
-            let mut qz = 4usize;
-            while qz > 2 && fixed_rows + err_rows + qr_rows_for(qz) as u16 > inner_max {
-                qz -= 1;
-            }
-            let qr_rows = if n > 0 { qr_rows_for(qz) } else { 0 };
-            let qr_width = n + 2 * qz;
-            let qr_fits = n > 0
-                && fixed_rows + err_rows + qr_rows as u16 <= inner_max
-                && (qr_width as u16).saturating_add(2) <= max_w;
-
-            if qr_fits {
-                let inner_h = fixed_rows + err_rows + qr_rows as u16;
-                let need_w = (qr_width as u16).saturating_add(6);
-                let desired_w = ((area.width as u32 * 70) / 100).max(44) as u16;
-                let popup_w = desired_w.max(need_w).min(max_w);
-                let popup_h = (inner_h + 2).min(max_h);
-                let popup = Rect::new(
-                    area.x + (area.width - popup_w) / 2,
-                    area.y + (area.height - popup_h) / 2,
-                    popup_w,
-                    popup_h,
-                );
-                layout.popup = popup;
-                f.render_widget(Clear, popup);
-                let block = Block::default()
-                    .title(" INITIALIZE TOTP VAULT ")
-                    .title_style(theme.title(true))
-                    .borders(Borders::ALL)
-                    .border_style(theme.border(true))
-                    .style(theme.base());
-                let inner = block.inner(popup);
-                f.render_widget(block, popup);
-
-                let chunks = Layout::default()
-                    .direction(Direction::Vertical)
-                    .constraints([
-                        Constraint::Length(1),
-                        Constraint::Length(qr_rows as u16),
-                        Constraint::Length(1),
-                        Constraint::Length(1),
-                        Constraint::Length(err_rows),
-                        Constraint::Length(1),
-                    ])
-                    .split(inner);
-
-                f.render_widget(
-                    Paragraph::new(Line::from(Span::styled(
-                        "Scan with your authenticator app:",
-                        theme.base(),
-                    )))
-                    .alignment(Alignment::Center),
-                    chunks[0],
-                );
-                f.render_widget(
-                    Paragraph::new(qr_lines(qr, qz)).alignment(Alignment::Center),
-                    chunks[1],
-                );
-                f.render_widget(
-                    Paragraph::new(Line::from(vec![
-                        Span::styled("Secret: ", theme.dimmed()),
-                        Span::styled(grouped_secret(secret), theme.accent().add_modifier(Modifier::BOLD)),
-                    ]))
-                    .alignment(Alignment::Center),
-                    chunks[2],
-                );
-                f.render_widget(
-                    Paragraph::new(Line::from(vec![
-                        Span::styled("Enter 6-digit code: ", theme.accent()),
-                        Span::styled(code.as_str(), theme.base()),
-                        Span::styled("_", theme.accent()),
-                    ]))
-                    .alignment(Alignment::Center),
-                    chunks[3],
-                );
-                if let Some(err) = error {
-                    f.render_widget(
-                        Paragraph::new(Line::from(Span::styled(
-                            truncate_right_str(&format!("! {err}"), chunks[4].width as usize),
-                            theme.error(),
-                        )))
-                        .alignment(Alignment::Center),
-                        chunks[4],
-                    );
-                }
-                render_button_bar(
-                    f,
-                    chunks[5],
-                    &mut layout,
-                    &[
-                        ("[Enter] Create & Unlock", ModalClick::VaultSubmit, true),
-                        ("[Ctrl+C] Copy Secret", ModalClick::VaultTotpCopySecret, false),
-                        ("[Ctrl+U] Copy URI", ModalClick::VaultTotpCopyUri, false),
-                        ("[Esc] Cancel", ModalClick::Close, false),
-                    ],
-                    theme,
-                );
-            } else {
-                // Tiny terminal: show the provisioning URI instead of the QR.
-                let popup = centered_rect(76, 13.min(max_h), area);
-                layout.popup = popup;
-                f.render_widget(Clear, popup);
-                let block = Block::default()
-                    .title(" INITIALIZE TOTP VAULT ")
-                    .title_style(theme.title(true))
-                    .borders(Borders::ALL)
-                    .border_style(theme.border(true))
-                    .style(theme.base());
-                let inner = block.inner(popup);
-                f.render_widget(block, popup);
-
-                let chunks = Layout::default()
-                    .direction(Direction::Vertical)
-                    .constraints([Constraint::Min(4), Constraint::Length(1)])
-                    .split(inner);
-
-                let mut lines = vec![
-                    Line::from(Span::styled(
-                        "Add this secret to your authenticator app:",
-                        theme.base(),
-                    )),
-                    Line::from(vec![
-                        Span::styled("  Secret : ", theme.dimmed()),
-                        Span::styled(grouped_secret(secret), theme.accent().add_modifier(Modifier::BOLD)),
-                    ]),
-                    Line::from(vec![
-                        Span::styled("  URI    : ", theme.dimmed()),
-                        Span::styled(
-                            truncate_right_str(uri, chunks[0].width.saturating_sub(11) as usize),
-                            theme.dimmed(),
-                        ),
-                    ]),
-                    Line::from(vec![
-                        Span::styled("Enter 6-digit code: ", theme.accent()),
-                        Span::styled(code.as_str(), theme.base()),
-                        Span::styled("_", theme.accent()),
-                    ]),
-                ];
-                if let Some(err) = error {
-                    lines.push(Line::from(Span::styled(format!("! {err}"), theme.error())));
-                }
-                f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), chunks[0]);
-                render_button_bar(
-                    f,
-                    chunks[1],
-                    &mut layout,
-                    &[
-                        ("[Enter] Create & Unlock", ModalClick::VaultSubmit, true),
-                        ("[Ctrl+C] Copy Secret", ModalClick::VaultTotpCopySecret, false),
-                        ("[Esc] Cancel", ModalClick::Close, false),
-                    ],
-                    theme,
-                );
-            }
-        }
-
-        Modal::VaultTotpBackup { secret, uri, qr, synced } => {
-            let max_w = area.width.saturating_sub(2);
-            let max_h = area.height.saturating_sub(2);
-            let n = qr.len();
-            let fixed_rows: u16 = 4;
-            let qr_rows_for = |qz: usize| (n + 2 * qz + 1) / 2;
-            let inner_max = max_h.saturating_sub(2);
-            let mut qz = 4usize;
-            while qz > 2 && fixed_rows + qr_rows_for(qz) as u16 > inner_max {
-                qz -= 1;
-            }
-            let qr_rows = if n > 0 { qr_rows_for(qz) } else { 0 };
-            let qr_width = n + 2 * qz;
-            let qr_fits = n > 0
-                && fixed_rows + qr_rows as u16 <= inner_max
-                && (qr_width as u16).saturating_add(2) <= max_w;
-
-            if qr_fits {
-                let inner_h = fixed_rows + qr_rows as u16;
-                let need_w = (qr_width as u16).saturating_add(6);
-                let desired_w = ((area.width as u32 * 70) / 100).max(56) as u16;
-                let popup_w = desired_w.max(need_w).min(max_w);
-                let popup_h = (inner_h + 2).min(max_h);
-                let popup = Rect::new(
-                    area.x + (area.width - popup_w) / 2,
-                    area.y + (area.height - popup_h) / 2,
-                    popup_w,
-                    popup_h,
-                );
-                layout.popup = popup;
-                f.render_widget(Clear, popup);
-                let block = Block::default()
-                    .title(" TOTP BACKUP / LINK ANOTHER PC ")
-                    .title_style(theme.title(true))
-                    .borders(Borders::ALL)
-                    .border_style(theme.border(true))
-                    .style(theme.base());
-                let inner = block.inner(popup);
-                f.render_widget(block, popup);
-
-                let chunks = Layout::default()
-                    .direction(Direction::Vertical)
-                    .constraints([
-                        Constraint::Length(1),
-                        Constraint::Length(qr_rows as u16),
-                        Constraint::Length(1),
-                        Constraint::Length(1),
-                        Constraint::Length(1),
-                    ])
-                    .split(inner);
-                f.render_widget(
-                    Paragraph::new(Line::from(Span::styled(
-                        "Enter this Base32 secret (or scan QR) once on any new PC:",
-                        theme.base(),
-                    )))
-                    .alignment(Alignment::Center),
-                    chunks[0],
-                );
-                f.render_widget(Paragraph::new(qr_lines(qr, qz)).alignment(Alignment::Center), chunks[1]);
-                f.render_widget(
-                    Paragraph::new(Line::from(vec![
-                        Span::styled("Secret: ", theme.dimmed()),
-                        Span::styled(grouped_secret(secret), theme.accent().add_modifier(Modifier::BOLD)),
-                    ]))
-                    .alignment(Alignment::Center),
-                    chunks[2],
-                );
-                let sync_status = if *synced {
-                    "Synced copy: totp.secret.enc in vault repo (new PCs enter the sync passphrase)"
-                } else {
-                    "Synced copy: none — press s to sync this secret via Git (keep repo private!)"
-                };
-                f.render_widget(
-                    Paragraph::new(Line::from(Span::styled(sync_status, theme.dimmed())))
-                        .alignment(Alignment::Center),
-                    chunks[3],
-                );
-                render_button_bar(
-                    f,
-                    chunks[4],
-                    &mut layout,
-                    &[
-                        ("[Ctrl+C] Copy Secret", ModalClick::VaultTotpCopySecret, true),
-                        ("[Ctrl+U] Copy URI", ModalClick::VaultTotpCopyUri, false),
-                        ("[s] Sync to Git", ModalClick::VaultTotpSyncSecret, false),
-                        ("[x] Remove Sync", ModalClick::VaultTotpRemoveSynced, false),
-                        ("[Esc] Back", ModalClick::Close, false),
-                    ],
-                    theme,
-                );
-            } else {
-                let popup = centered_rect(76, 11.min(max_h), area);
-                layout.popup = popup;
-                f.render_widget(Clear, popup);
-                let block = Block::default()
-                    .title(" TOTP BACKUP / LINK ANOTHER PC ")
-                    .title_style(theme.title(true))
-                    .borders(Borders::ALL)
-                    .border_style(theme.border(true))
-                    .style(theme.base());
-                let inner = block.inner(popup);
-                f.render_widget(block, popup);
-                let chunks = Layout::default()
-                    .direction(Direction::Vertical)
-                    .constraints([Constraint::Min(4), Constraint::Length(1)])
-                    .split(inner);
-                let lines = vec![
-                    Line::from(Span::styled(
-                        "Enter this Base32 secret once on any new PC after Git sync:",
-                        theme.base(),
-                    )),
-                    Line::from(vec![
-                        Span::styled("  Secret : ", theme.dimmed()),
-                        Span::styled(grouped_secret(secret), theme.accent().add_modifier(Modifier::BOLD)),
-                    ]),
-                    Line::from(vec![
-                        Span::styled("  URI    : ", theme.dimmed()),
-                        Span::styled(
-                            truncate_right_str(uri, chunks[0].width.saturating_sub(11) as usize),
-                            theme.dimmed(),
-                        ),
-                    ]),
-                    Line::from(Span::styled(
-                        if *synced {
-                            "  Synced : totp.secret.enc present in vault repo (passphrase-protected)"
-                        } else {
-                            "  Synced : none — press s to sync this secret via Git"
-                        },
-                        theme.dimmed(),
-                    )),
-                ];
-                f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), chunks[0]);
-                render_button_bar(
-                    f,
-                    chunks[1],
-                    &mut layout,
-                    &[
-                        ("[Ctrl+C] Copy Secret", ModalClick::VaultTotpCopySecret, true),
-                        ("[Ctrl+U] Copy URI", ModalClick::VaultTotpCopyUri, false),
-                        ("[s] Sync to Git", ModalClick::VaultTotpSyncSecret, false),
-                        ("[x] Remove Sync", ModalClick::VaultTotpRemoveSynced, false),
-                        ("[Esc] Back", ModalClick::Close, false),
-                    ],
-                    theme,
-                );
-            }
-        }
-
-        Modal::TotpSyncPassphrase { pass, confirm, focus_confirm, error } => {
-            let popup = centered_rect(56, 13, area);
-            layout.popup = popup;
-            f.render_widget(Clear, popup);
-            let block = Block::default()
-                .title(" SYNC TOTP SECRET TO GIT ")
-                .title_style(theme.title(true))
-                .borders(Borders::ALL)
-                .border_style(theme.border(true))
-                .style(theme.base());
-            let inner = block.inner(popup);
-            f.render_widget(block, popup);
-
-            let chunks = Layout::default()
-                .direction(Direction::Vertical)
-                .constraints([Constraint::Min(3), Constraint::Length(1)])
-                .split(inner);
-
-            let mut lines = vec![
-                Line::from(Span::styled(
-                    "Set a passphrase protecting the synced TOTP secret (totp.secret.enc):",
-                    theme.base(),
-                )),
-                Line::from(Span::styled(
-                    "New PCs enter it once at unlock. It is never stored anywhere.",
-                    theme.dimmed(),
-                )),
-                Line::from(""),
-                Line::from(vec![
-                    Span::styled("Passphrase: ", if !*focus_confirm { theme.accent() } else { theme.dimmed() }),
-                    Span::styled("*".repeat(pass.len()), theme.base()),
-                    Span::styled(if !*focus_confirm { "_" } else { "" }, theme.accent()),
-                ]),
-            ];
-            layout.hits.push((Rect::new(chunks[0].x, chunks[0].y + 3, chunks[0].width, 1), ModalClick::TotpSyncPassFocus(false)));
-            lines.push(Line::from(vec![
-                Span::styled("Confirm:    ", if *focus_confirm { theme.accent() } else { theme.dimmed() }),
-                Span::styled("*".repeat(confirm.len()), theme.base()),
-                Span::styled(if *focus_confirm { "_" } else { "" }, theme.accent()),
-            ]));
-            layout.hits.push((Rect::new(chunks[0].x, chunks[0].y + 4, chunks[0].width, 1), ModalClick::TotpSyncPassFocus(true)));
-            if let Some(err) = error {
-                lines.push(Line::from(""));
-                lines.push(Line::from(Span::styled(format!("! {err}"), theme.error())));
-            }
-            f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), chunks[0]);
-            render_button_bar(
-                f,
-                chunks[1],
-                &mut layout,
-                &[("[Enter] Sync Secret", ModalClick::TotpSyncPassSubmit, true), ("[Esc] Cancel", ModalClick::Close, false)],
-                theme,
-            );
-        }
-
-        Modal::VaultTotpUnlock { code, secret_input, need_secret, focus_secret, error, .. } => {
-            let popup = centered_rect(76, if *need_secret { 14 } else { 10 }, area);
-            layout.popup = popup;
-            f.render_widget(Clear, popup);
-            let block = Block::default()
-                .title(" UNLOCK VAULT (TOTP) ")
-                .title_style(theme.title(true))
-                .borders(Borders::ALL)
-                .border_style(theme.border(true))
-                .style(theme.base());
-            let inner = block.inner(popup);
-            f.render_widget(block, popup);
-
-            let chunks = Layout::default()
-                .direction(Direction::Vertical)
-                .constraints([Constraint::Min(5), Constraint::Length(1)])
-                .split(inner);
-
-            let intro = if *need_secret {
-                "Enter sync passphrase (or Base32 secret / otpauth:// URI) once on this PC, then code:"
-            } else {
-                "Enter the 6-digit code from your authenticator:"
-            };
-            let mut lines = vec![
-                Line::from(Span::styled(truncate_right_str(intro, chunks[0].width as usize), theme.base())),
-                Line::from(""),
-            ];
-            if *need_secret {
-                let sec_row = idx_line(&lines);
-                let max_sec = chunks[0].width.saturating_sub(15) as usize;
-                let sec_disp = truncate_left_str(secret_input.as_str(), max_sec.max(8));
-                lines.push(Line::from(vec![
-                    Span::styled(
-                        "TOTP Secret: ",
-                        if *focus_secret { theme.accent() } else { theme.dimmed() },
-                    ),
-                    Span::styled(sec_disp, theme.base()),
-                    Span::styled(if *focus_secret { "_" } else { "" }, theme.accent()),
-                ]));
-                layout.hits.push((
-                    Rect::new(chunks[0].x, chunks[0].y + sec_row, chunks[0].width, 1),
-                    ModalClick::VaultTotpFocus(true),
-                ));
-                lines.push(Line::from(Span::styled(
-                    truncate_right_str(
-                        "  (sync passphrase, Base32 backup, or otpauth:// URI; then stored locally)",
-                        chunks[0].width as usize,
-                    ),
-                    theme.dimmed(),
-                )));
-                lines.push(Line::from(""));
-            }
-            let code_row = idx_line(&lines);
-            lines.push(Line::from(vec![
-                Span::styled(
-                    "TOTP Code  : ",
-                    if !*focus_secret { theme.accent() } else { theme.dimmed() },
-                ),
-                Span::styled(code.as_str(), theme.base()),
-                Span::styled(if !*focus_secret { "_" } else { "" }, theme.accent()),
-            ]));
-            layout.hits.push((
-                Rect::new(chunks[0].x, chunks[0].y + code_row, chunks[0].width, 1),
-                ModalClick::VaultTotpFocus(false),
-            ));
-            if !*need_secret {
-                lines.push(Line::from(Span::styled(
-                    "  (using the TOTP secret stored locally on this machine)",
-                    theme.dimmed(),
-                )));
-            }
-            if let Some(err) = error {
-                lines.push(Line::from(Span::styled(format!("! {err}"), theme.error())));
-            }
-            f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), chunks[0]);
-            if *need_secret {
-                render_button_bar(
-                    f,
-                    chunks[1],
-                    &mut layout,
-                    &[("[Enter] Unlock", ModalClick::VaultSubmit, true), ("[Esc] Cancel", ModalClick::Close, false)],
-                    theme,
-                );
-            } else {
-                render_button_bar(
-                    f,
-                    chunks[1],
-                    &mut layout,
-                    &[
-                        ("[Enter] Unlock", ModalClick::VaultSubmit, true),
-                        ("[F2] Enter Secret", ModalClick::VaultTotpToggleSecret, false),
-                        ("[Esc] Cancel", ModalClick::Close, false),
-                    ],
-                    theme,
-                );
-            }
         }
 
         Modal::HostEditor(form) => {
@@ -1724,7 +1217,6 @@ pub fn render_modal(
                         ("[d] Delete", ModalClick::SecretDelete, false),
                         ("[u] Unlock", ModalClick::SecretUnlock, !vault_unlocked),
                         ("[s] Sync Keys", ModalClick::SecretSyncLocalKeys, false),
-                        ("[t] TOTP Backup", ModalClick::SecretTotpBackup, false),
                         ("[Esc] Close", ModalClick::Close, false),
                     ],
                     theme,
@@ -2379,7 +1871,7 @@ pub fn render_modal(
                 Line::from(Span::styled(" GLOBAL (all top/bottom menu badges and tabs are clickable)", theme.accent())),
                 Line::from("  F1            Help               |  F2 / F3  Toggle Hosts / SFTP"),
                 Line::from("  F4            Git Config + Token |  F5       Git Sync Inventory"),
-                Line::from("  F6            CRT & Theme        |  F10      Vault Lock/Unlock (TOTP)"),
+                Line::from("  F6            CRT & Theme        |  F10      Vault Lock/Unlock (Passphrase)"),
                 Line::from("  Alt+Left/Right  Switch Pane      |  Alt+1..9 Tabs  |  Alt+W Close"),
                 Line::from("  Ctrl+Q        Quit n7ssh         |  Tab      Cycle non-shell panes"),
                 Line::from(Span::styled(" GIT SYNC", theme.accent())),
@@ -2812,53 +2304,6 @@ fn render_git_repos(f: &mut Frame, area: Rect, layout: &mut ModalLayout, st: &Gi
         theme,
     );
 }
-/// Groups a Base32 secret in blocks of 4 for readable display.
-fn grouped_secret(secret: &str) -> String {
-    let chars: Vec<char> = secret.chars().collect();
-    let mut out = String::new();
-    for (i, chunk) in chars.chunks(4).enumerate() {
-        if i > 0 {
-            out.push(' ');
-        }
-        out.extend(chunk);
-    }
-    out
-}
-
-/// Row index of the next line to be pushed into a modal paragraph.
-fn idx_line(lines: &[Line<'_>]) -> u16 {
-    lines.len() as u16
-}
-
-/// Renders a QR matrix as half-block terminal lines (two vertical modules per
-/// cell) with a white quiet zone. Uses hard RGB black/white so it stays
-/// high-contrast and scannable in both the TUI and the CRT renderer.
-fn qr_lines(qr: &[Vec<bool>], qz: usize) -> Vec<Line<'static>> {
-    const DARK: Color = Color::Rgb(0, 0, 0);
-    const LIGHT: Color = Color::Rgb(255, 255, 255);
-    let n = qr.len();
-    let total = n + 2 * qz;
-    let rows = total.div_ceil(2);
-    let is_dark = |x: isize, y: isize| -> bool {
-        let xi = x - qz as isize;
-        let yi = y - qz as isize;
-        xi >= 0 && yi >= 0 && (xi as usize) < n && (yi as usize) < n && qr[yi as usize][xi as usize]
-    };
-    let mut lines = Vec::with_capacity(rows);
-    for r in 0..rows {
-        let y_top = (r * 2) as isize;
-        let y_bot = y_top + 1;
-        let mut spans = Vec::with_capacity(total);
-        for x in 0..total {
-            let fg = if is_dark(x as isize, y_top) { DARK } else { LIGHT };
-            let bg = if is_dark(x as isize, y_bot) { DARK } else { LIGHT };
-            spans.push(Span::styled("▀", Style::default().fg(fg).bg(bg)));
-        }
-        lines.push(Line::from(spans));
-    }
-    lines
-}
-
 fn truncate_left_str(s: &str, max: usize) -> String {
     let chars: Vec<char> = s.chars().collect();
     if chars.len() <= max || max < 4 {

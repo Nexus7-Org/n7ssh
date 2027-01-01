@@ -11,7 +11,7 @@ A lightweight, single-binary retro CRT SSH and SFTP manager inspired by Nexus-7,
 - **Terminal fallback (`--tui`):** runs the exact same interface inside any terminal emulator or headless SSH session.
 - **Pure-Rust multiplexed SSH + SFTP (`russh` + `russh-sftp`):** opens both the interactive PTY shell (`alacritty_terminal` VTE) and the side SFTP subsystem on a single authenticated SSH connection (no duplicate login or 2FA prompt). Supports `ProxyJump` bastions, `known_hosts` TOFU verification, SSH agent, key files, passwords, and keyboard-interactive auth.
 - **Side SFTP panel (`F3`):** browse remote directories alongside your shell, optionally follow shell `cd` via OSC 7, drag & drop files or folders to upload (or use the built-in File Picker), stream chunked uploads/downloads with live progress & cancel (`[×]` or `Esc`), `mkdir`/`rename`/`chmod`/`delete`, and quick-edit small remote config files in place.
-- **Git-backed inventory + TOTP-locked encrypted vault:** host metadata lives in readable per-host TOML files (`hosts/<id>.toml`) for clean Git diffs and merges, while passwords and private keys are encrypted at rest with **Argon2id + XChaCha20-Poly1305** (`secrets/<id>.enc`, AAD-bound per secret ID, `zeroize` on drop). Vaults unlock with a 6-digit **TOTP** code from an authenticator app: the Argon2id master key is derived from a random 160-bit TOTP secret kept on your machine (`~/.config/n7ssh/totp.secret`, mode 0600) and — only if you opt in via the TOTP Backup modal (`s`) — also synced to the vault repo encrypted under a sync passphrase you choose (`totp.secret.enc`, Argon2id + XChaCha20-Poly1305), so other PCs adopt it after entering the passphrase once at unlock. Legacy passphrase vaults still unlock. Syncs via the system `git` binary with an in-app merge conflict resolver.
+- **Git-backed inventory + passphrase-encrypted vault:** host metadata lives in readable per-host TOML files (`hosts/<id>.toml`) for clean Git diffs and merges, while passwords and private keys are encrypted at rest with **Argon2id + XChaCha20-Poly1305** (`secrets/<id>.enc`, AAD-bound per secret ID, `zeroize` on drop). The Argon2id master key is derived from your vault passphrase, so the same passphrase unlocks the encrypted secrets on every PC after Git sync. The passphrase is never stored; only KDF parameters, salt, and a canary are written to `vault.toml`. Syncs via the system `git` binary with an in-app merge conflict resolver.
 - **Private-token Git wizard (`F4`):** uses your existing SSH keys/credential helper as-is, or accepts a GitHub/GitLab personal access token — validates it, lists your repos with search, connects with one keypress, or creates a new **always-private** repo marked with `.n7ssh.json`. On a second PC, paste the same token and pick the n7ssh-marked repo to connect.
 
 ## Build & Run
@@ -52,7 +52,7 @@ All top bar badges (`GIT`, `VAULT`, `CRT`), session tabs (including `×` close a
 | `F4` | Git Config: existing-auth Remote URL, Auto-Sync, Save/Sync, and Token Setup wizard (PAT → validate → search/connect or create private repo) |
 | `F5` | Sync inventory & encrypted vault with Git (opens `F4` if no remote is set) |
 | `F6` | CRT Appearance, Theme, Font Size & `~/.ssh/config` import |
-| `F10` | Lock / Unlock encrypted vault (TOTP code; first use enrolls your authenticator) |
+| `F10` | Lock / Unlock encrypted vault (passphrase; first use creates the vault) |
 | `Alt+Left` / `Alt+Right` | Switch pane focus (`Hosts` / `Terminal` / `SFTP`) |
 | `Tab` | Cycle panes when not inside an active shell session |
 | `Alt+1..9` / `Alt+W` | Switch / close SSH session tab (or click `×` / middle-click tab) |
@@ -100,8 +100,7 @@ All top bar badges (`GIT`, `VAULT`, `CRT`), session tabs (including `×` close a
 - **Copy / Paste & Save:** `Ctrl+C` copy active field, `Ctrl+V` or Right-click paste, `Ctrl+S` save, `Esc` cancel/close.
 - **Host Editor / New Secret:** `Left` / `Right` / `Space` cycle Auth Mode or Secret Kind; dropping a key file onto the window fills the key path directly.
 - **Vault Secret Manager:** `a` add secret, `d` delete secret, `u` unlock vault.
-- **TOTP vault:** first `F10` (or any vault unlock) generates a Base32 secret and displays a scannable QR code (plus the Base32 text for manual entry). Scan it with your authenticator app, then type the 6-digit code to confirm and create the vault (`Ctrl+C` copies the underlying `otpauth://` URI). Later unlocks ask only for the current 6-digit code. On another PC, paste the Base32 backup secret once alongside the code; it is saved locally (`~/.config/n7ssh/totp.secret`, mode 0600) for subsequent unlocks.
-- **Legacy passphrase vault:** existing vaults created before TOTP still show the passphrase prompt and unlock normally.
+- **Passphrase vault:** first `F10` (or any vault unlock) asks you to set and confirm a vault passphrase, then creates the vault. Later unlocks ask for that passphrase. On another PC, enter the same passphrase after Git sync to decrypt the synced secrets.
 - **CRT File Picker:** `Up` / `Down` / `PageUp` / `PageDown` browse, `Enter` open directory or select file, `Backspace` parent dir, `~` home dir, `.` hidden files, `/` filter, `Esc` back.
 - **Quick Editor:** Arrow keys, `Home` / `End`, `Ctrl+C` / `Ctrl+V`, `Ctrl+S` save to server, `Esc` close.
 - **Git Conflict Resolver:** `L` keep local, `R` take remote, `A` abort rebase, `Esc` close.
@@ -122,17 +121,15 @@ Repository recognition uses the committed `.n7ssh.json` marker (`{"tool":"n7ssh"
 
 Token storage: a validated token is saved encrypted inside your vault (`secrets/git-pat-github.enc` / `secrets/git-pat-gitlab.enc`) when the vault is unlocked, and `[ Use Saved Token ]` reloads it next time. The HTTPS remote written to `.git/config` embeds the token for push/pull, while `config.toml` keeps only the clean URL. The token is never shown in clear text or written to logs. Reset a saved token from the Vault Secrets Manager (`k`).
 
-## TOTP Vault Unlock
+## Passphrase Vault Encryption
 
-New vaults are created and unlocked with TOTP (RFC 6238, SHA-1, 6 digits, 30 s period, ±1 step clock skew):
+New vaults are created and unlocked with a master passphrase:
 
-1. Press `F10` on a fresh machine. n7ssh generates a random 160-bit secret and shows a QR code for the `otpauth://totp/n7ssh:vault?...` provisioning URI (scan it in your authenticator app, or enter the Base32 secret printed below it manually; `Ctrl+C` copies the URI).
-2. Enter the current 6-digit code. n7ssh writes `vault.toml` with `kdf = "argon2id+totp"`, derives the XChaCha20-Poly1305 master key from the secret via Argon2id, saves the secret locally to `~/.config/n7ssh/totp.secret` (mode 0600), and unlocks.
-3. Later unlocks only need the 6-digit code; `F10` locks immediately, zeroizing the master key.
-4. **Second PC:** after cloning the repo, paste the Base32 backup secret shown at setup once, then the 6-digit code. The secret is verified against the vault canary and saved locally (`0600`) for future unlocks. If the secret was synced from another PC (step 5), enter the sync passphrase instead of the Base32 secret — the encrypted copy (`totp.secret.enc`) is decrypted, verified against the vault canary, adopted, and saved locally the first time you unlock.
-5. **Optional secret sync (passphrase):** on a PC that has the local secret, open the vault → Vault Secrets Manager (`k`) → `t` (TOTP Backup), press `s`, and set a sync passphrase — the secret is written into the vault repo encrypted as `totp.secret.enc` (synced by the normal `F5` Git sync). The passphrase is never stored anywhere; on a new PC you enter it once in the unlock dialog plus the 6-digit code. Press `x` to remove the synced copy (it remains in older Git commits). **Trade-off:** anyone with the repo *and* the passphrase can decrypt the vault, so use a strong, unique passphrase — but the repo alone no longer suffices. The 6-digit code is still required at every unlock.
-
-`vault.toml` (synced via Git) contains only KDF parameters, salt, and the encrypted canary; by default the TOTP secret itself is never committed, so the repository alone cannot decrypt secrets. It is only written into the repo when you explicitly opt in with `s` in the TOTP Backup modal, encrypted under a sync passphrase you choose (`totp.secret.enc`). The TOTP code gates in-app unlock, while the Argon2id-derived master key protects the encrypted files. Vaults created earlier with a master passphrase remain unlockable via the legacy passphrase prompt.
+1. Press `F10` on a fresh machine. Enter and confirm your vault passphrase.
+2. n7ssh writes `vault.toml` (`kdf = "argon2id"` with KDF parameters, salt, and an encrypted canary), derives the XChaCha20-Poly1305 master key from the passphrase via Argon2id, and unlocks the vault.
+3. Every password and private key is encrypted with that master key into `secrets/<id>.enc` before syncing to the GitHub/GitLab repository.
+4. Later unlocks only need the passphrase; `F10` locks immediately, zeroizing the master key.
+5. **Second PC:** after cloning the repo, press `F10` and enter the same passphrase. The canary verifies it before decrypting the synced secrets. The passphrase is never stored anywhere and is never committed to the repository — keep it safe, since losing it makes the encrypted secrets unrecoverable.
 
 ## Git Vault Layout
 
@@ -141,13 +138,10 @@ Default location: `~/.local/share/n7ssh/repo/`
 ```text
 repo/
 ├── .n7ssh.json           # n7ssh vault marker (identifies repos created by n7ssh)
-├── vault.toml            # Argon2id KDF params, salt, canary; kdf = "argon2id+totp" for TOTP vaults
-├── totp.secret.enc       # OPTIONAL passphrase-encrypted TOTP secret copy (sync via TOTP Backup `s`)
+├── vault.toml            # Argon2id KDF params, salt, encrypted canary
 ├── hosts/<id>.toml       # Plaintext host info (name, group, host, port, user, auth ref, jump_host)
 ├── secrets/<id>.enc      # XChaCha20-Poly1305 AEAD-encrypted password or private key
 └── themes/               # Optional custom TOML themes synced across machines
 ```
-
-Per-machine (not synced by default): `~/.config/n7ssh/totp.secret` stores the Base32 TOTP secret with mode `0600`.
 
 The Terminus fonts in `assets/fonts/` are licensed under the SIL Open Font License (`OFL.TXT`).

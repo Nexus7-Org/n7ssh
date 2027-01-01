@@ -13,10 +13,8 @@ const CANARY_PLAINTEXT: &[u8] = b"n7ssh-vault-canary-v1";
 const CANARY_AAD: &[u8] = b"n7ssh:v1:canary";
 const ENVELOPE_VERSION: u8 = 1;
 
-/// Legacy header marker: master key derived from a user passphrase.
+/// Header marker: master key derived from a user passphrase.
 pub const KDF_ARGON2ID: &str = "argon2id";
-/// TOTP header marker: master key derived from the per-machine TOTP secret.
-pub const KDF_TOTP: &str = "argon2id+totp";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct VaultHeader {
@@ -27,13 +25,6 @@ pub struct VaultHeader {
     pub parallelism: u32,
     pub salt_b64: String,
     pub canary_b64: String,
-}
-
-impl VaultHeader {
-    /// True when this vault is unlocked with TOTP rather than a passphrase.
-    pub fn is_totp(&self) -> bool {
-        self.kdf == KDF_TOTP
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -70,7 +61,7 @@ pub struct MasterKey {
     bytes: Zeroizing<[u8; 32]>,
 }
 
-/// Argon2id key derivation shared by vault keys and the TOTP transport copy.
+/// Argon2id key derivation shared by vault keys.
 fn derive_key(
     material: &str,
     salt: &[u8],
@@ -90,12 +81,14 @@ fn derive_key(
 
 impl MasterKey {
     pub fn derive(passphrase: &str, header: &VaultHeader) -> Result<Self> {
+        if header.kdf != KDF_ARGON2ID {
+            bail!("unsupported vault KDF '{}' (passphrase-only vaults are supported)", header.kdf);
+        }
         let salt = B64.decode(&header.salt_b64).context("invalid vault salt")?;
         let bytes = derive_key(passphrase, &salt, header.mem_kib, header.iterations, header.parallelism)?;
         Ok(Self { bytes })
     }
 
-    /// Legacy passphrase vault creation.
     pub fn create_vault(passphrase: &str) -> Result<(VaultHeader, Self)> {
         Self::create_vault_with_params(passphrase, 65_536, 3, 1)
     }
@@ -106,42 +99,18 @@ impl MasterKey {
         iterations: u32,
         parallelism: u32,
     ) -> Result<(VaultHeader, Self)> {
-        Self::create_with_kdf(passphrase, KDF_ARGON2ID, mem_kib, iterations, parallelism)
-    }
-
-    /// Creates a TOTP vault whose master key is derived from the Base32 secret.
-    pub fn create_totp_vault(totp_secret_b32: &str) -> Result<(VaultHeader, Self)> {
-        Self::create_totp_vault_with_params(totp_secret_b32, 65_536, 3, 1)
-    }
-
-    pub fn create_totp_vault_with_params(
-        totp_secret_b32: &str,
-        mem_kib: u32,
-        iterations: u32,
-        parallelism: u32,
-    ) -> Result<(VaultHeader, Self)> {
-        Self::create_with_kdf(totp_secret_b32, KDF_TOTP, mem_kib, iterations, parallelism)
-    }
-
-    fn create_with_kdf(
-        secret_material: &str,
-        kdf: &str,
-        mem_kib: u32,
-        iterations: u32,
-        parallelism: u32,
-    ) -> Result<(VaultHeader, Self)> {
         let mut salt = [0u8; 16];
         OsRng.fill_bytes(&mut salt);
         let mut header = VaultHeader {
             version: 1,
-            kdf: kdf.into(),
+            kdf: KDF_ARGON2ID.into(),
             mem_kib,
             iterations,
             parallelism,
             salt_b64: B64.encode(salt),
             canary_b64: String::new(),
         };
-        let key = Self::derive(secret_material, &header)?;
+        let key = Self::derive(passphrase, &header)?;
         let canary = key.seal_raw(CANARY_PLAINTEXT, CANARY_AAD)?;
         header.canary_b64 = B64.encode(canary);
         Ok((header, key))
@@ -232,77 +201,6 @@ impl MasterKey {
     }
 }
 
-/// On-disk envelope for the passphrase-encrypted TOTP secret copy synced
-/// in the vault repo (`totp.secret.enc`). The sync passphrase is never
-/// stored anywhere; it only exists in memory while sealing/opening.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct TransportEnvelope {
-    pub version: u8,
-    pub mem_kib: u32,
-    pub iterations: u32,
-    pub parallelism: u32,
-    pub salt_b64: String,
-    pub nonce_b64: String,
-    pub ciphertext_b64: String,
-}
-
-const TRANSPORT_AAD: &[u8] = b"n7ssh:v1:totp-transport";
-const TRANSPORT_VERSION: u8 = 1;
-
-pub fn seal_totp_transport(passphrase: &str, secret_b32: &str) -> Result<TransportEnvelope> {
-    seal_totp_transport_with_params(passphrase, secret_b32, 65_536, 3, 1)
-}
-
-pub fn seal_totp_transport_with_params(
-    passphrase: &str,
-    secret_b32: &str,
-    mem_kib: u32,
-    iterations: u32,
-    parallelism: u32,
-) -> Result<TransportEnvelope> {
-    let mut salt = [0u8; 16];
-    OsRng.fill_bytes(&mut salt);
-    let key = derive_key(passphrase, &salt, mem_kib, iterations, parallelism)?;
-    let mut nonce = [0u8; 24];
-    OsRng.fill_bytes(&mut nonce);
-    let cipher = XChaCha20Poly1305::new((&*key).into());
-    let ct = cipher
-        .encrypt(
-            XNonce::from_slice(&nonce),
-            Payload { msg: secret_b32.as_bytes(), aad: TRANSPORT_AAD },
-        )
-        .map_err(|_| anyhow::anyhow!("totp transport encryption failed"))?;
-    Ok(TransportEnvelope {
-        version: TRANSPORT_VERSION,
-        mem_kib,
-        iterations,
-        parallelism,
-        salt_b64: B64.encode(salt),
-        nonce_b64: B64.encode(nonce),
-        ciphertext_b64: B64.encode(ct),
-    })
-}
-
-pub fn open_totp_transport(passphrase: &str, env: &TransportEnvelope) -> Result<Zeroizing<String>> {
-    if env.version != TRANSPORT_VERSION {
-        bail!("unsupported totp transport version {}", env.version);
-    }
-    let salt = B64.decode(&env.salt_b64).context("invalid totp transport salt")?;
-    let nonce = B64.decode(&env.nonce_b64).context("invalid totp transport nonce")?;
-    if nonce.len() != 24 {
-        bail!("invalid totp transport nonce length");
-    }
-    let ct = B64.decode(&env.ciphertext_b64).context("invalid totp transport ciphertext")?;
-    let key = derive_key(passphrase, &salt, env.mem_kib, env.iterations, env.parallelism)?;
-    let cipher = XChaCha20Poly1305::new((&*key).into());
-    let plain = cipher
-        .decrypt(XNonce::from_slice(&nonce), Payload { msg: &ct, aad: TRANSPORT_AAD })
-        .map_err(|_| anyhow::anyhow!("wrong TOTP sync passphrase or corrupt totp.secret.enc"))?;
-    Ok(Zeroizing::new(
-        String::from_utf8(plain).context("corrupt totp transport plaintext")?,
-    ))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -338,30 +236,9 @@ mod tests {
     }
 
     #[test]
-    fn totp_transport_roundtrip_and_wrong_passphrase_fails() {
-        let secret = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
-        let env = seal_totp_transport_with_params("sync passphrase", secret, 1024, 1, 1).unwrap();
-        assert!(!env.ciphertext_b64.contains("GEZD"), "secret must not appear in ciphertext");
-        assert_eq!(open_totp_transport("sync passphrase", &env).unwrap().as_str(), secret);
-        assert!(open_totp_transport("wrong passphrase", &env).is_err());
-        let mut tampered = env.clone();
-        tampered.ciphertext_b64 = B64.encode(b"tampered-ciphertext-0123456789");
-        assert!(open_totp_transport("sync passphrase", &tampered).is_err());
-    }
-
-    #[test]
-    fn totp_vault_marks_header_and_rejects_wrong_secret() {
-        let secret = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
-        let (header, key) = MasterKey::create_totp_vault_with_params(secret, 1024, 1, 1).unwrap();
-        assert!(header.is_totp());
-        assert!(key.verify_canary(&header).is_ok());
-
-        let other = "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP";
-        let wrong = MasterKey::derive(other, &header).unwrap();
-        assert!(wrong.verify_canary(&header).is_err());
-
-        // Legacy headers are not mistaken for TOTP vaults.
-        let (legacy, _) = MasterKey::create_vault_with_params("pass", 1024, 1, 1).unwrap();
-        assert!(!legacy.is_totp());
+    fn unsupported_kdf_is_rejected() {
+        let (mut header, _) = MasterKey::create_vault_with_params("pass", 1024, 1, 1).unwrap();
+        header.kdf = "scrypt".into();
+        assert!(MasterKey::derive("pass", &header).is_err());
     }
 }

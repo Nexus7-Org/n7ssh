@@ -59,8 +59,8 @@ pub fn home_dir() -> PathBuf {
     }
     // Windows normally has no HOME (Git Bash/MSYS may set one, handled
     // above), so fall back to the standard Windows profile variables.
-    // Without this, home resolves to "." and config/repo/totp.secret end
-    // up relative to whatever directory the app was launched from.
+    // Without this, home resolves to "." and config/repo paths end up
+    // relative to whatever directory the app was launched from.
     #[cfg(windows)]
     {
         if let Some(profile) = std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()) {
